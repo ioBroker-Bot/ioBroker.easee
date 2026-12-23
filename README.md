@@ -4,6 +4,7 @@
 
 [![NPM version](http://img.shields.io/npm/v/iobroker.easee.svg)](https://www.npmjs.com/package/iobroker.easee)
 [![Downloads](https://img.shields.io/npm/dm/iobroker.easee.svg)](https://www.npmjs.com/package/iobroker.easee)
+![Number of Installations](http://iobroker.live/badges/easee-stable.svg)
 ![Number of Installations (latest)](http://iobroker.live/badges/easee-installed.svg)
 <!-- ![Number of Installations (stable)](http://iobroker.live/badges/easee-stable.svg) -->
 
