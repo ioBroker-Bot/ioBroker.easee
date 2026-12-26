@@ -87,10 +87,10 @@ export const BLE_GATEWAY_CONNECT_TIMEOUT_MS = 15_000;
 /**
  * Setup timeout for the Bluetooth client in gateway mode. The gateway runs the
  * connects of all its client adapters one after the other, and the client
- * helper allows discovery + link + service discovery (about 45 s) per
+ * helper allows discovery + link + service discovery and queue margin (up to 75 s) per
  * gattConnect; one quick retry may follow.
  */
-export const BLE_GATEWAY_SETUP_TIMEOUT_MS = 70_000;
+export const BLE_GATEWAY_SETUP_TIMEOUT_MS = 100_000;
 
 // Connect errors where the controller lost the link while setting it up
 // (HCI 0x02 "Unknown Connection Identifier", 0x3E "Connection Failed to be
@@ -115,14 +115,6 @@ const CHANNELS = Object.keys(BLUETOOTH_CHARACTERISTICS) as BluetoothChannel[];
 
 type BleGatewayScannerInterfaces = BluetoothScanner &
   BluetoothAdapterStatusProvider;
-
-/** What the scanner needs from the adapter to watch the gateway's `alive` state. */
-export interface BleGatewayAliveSource {
-  subscribeForeignStatesAsync(pattern: string): Promise<unknown>;
-  getForeignStateAsync(
-    id: string,
-  ): Promise<{ val: unknown } | null | undefined>;
-}
 
 export interface BleGatewayScannerOptions {
   readonly discoverTimeoutMs?: number;
@@ -200,6 +192,49 @@ function hasEaseeManufacturerId(packet: BleGatewayPacket): boolean {
     data.length >= 2 &&
     data.readUInt16LE(0) === BLUETOOTH_MANUFACTURER_ID
   );
+}
+
+/** Log only UUIDs and standard characteristic capabilities, not addresses or payloads. */
+function logGattInventory(
+  logger: BluetoothDiagnosticLogger | undefined,
+  characteristics: readonly BleGattCharacteristic[],
+): void {
+  if (!logger) {
+    return;
+  }
+  const uuidField = (uuid: string): string => {
+    const hex = uuid.toLowerCase().replace(/-/g, "");
+    return /^(?:[0-9a-f]{4}|[0-9a-f]{8}|[0-9a-f]{32})$/.test(hex)
+      ? `u-${hex}`
+      : "invalid";
+  };
+  logBluetoothDiagnostic(logger, "gatt.inventory", "observed", {
+    fields: { count: characteristics.length },
+  });
+  for (const [index, characteristic] of characteristics
+    .slice(0, 100)
+    .entries()) {
+    logBluetoothDiagnostic(
+      logger,
+      "gatt.characteristic_inventory",
+      "observed",
+      {
+        fields: {
+          index,
+          service: uuidField(characteristic.serviceUuid),
+          characteristic: uuidField(characteristic.uuid),
+          expectedService:
+            normalizeUuid(characteristic.serviceUuid) === SERVICE_UUID,
+          notify: characteristic.properties.includes("notify"),
+          indicate: characteristic.properties.includes("indicate"),
+          write: characteristic.properties.includes("write"),
+          writeWithoutResponse: characteristic.properties.includes(
+            "writeWithoutResponse",
+          ),
+        },
+      },
+    );
+  }
 }
 
 /**
@@ -548,7 +583,6 @@ export class BleGatewayBluetoothScanner implements BleGatewayScannerInterfaces {
    * Creates a scanner that uses the given gateway client.
    *
    * @param client The ble-gateway client helper wired into the adapter's message, stateChange and unload handlers.
-   * @param adapter Used to watch the gateway's `alive` state.
    * @param gatewayInstance The ble-gateway instance id, e.g. "ble-gateway.0".
    * @param timers Adapter-owned timer API.
    * @param diagnosticLogger Optional logger for sanitized BLE phase diagnostics.
@@ -556,7 +590,6 @@ export class BleGatewayBluetoothScanner implements BleGatewayScannerInterfaces {
    */
   constructor(
     private readonly client: BleGatewayClient,
-    private readonly adapter: BleGatewayAliveSource,
     private readonly gatewayInstance: string,
     private readonly timers: BluetoothTimerApi,
     private readonly diagnosticLogger?: BluetoothDiagnosticLogger,
@@ -579,9 +612,11 @@ export class BleGatewayBluetoothScanner implements BleGatewayScannerInterfaces {
 
   /** Starts watching whether the gateway instance runs. */
   async init(): Promise<void> {
-    await this.adapter.subscribeForeignStatesAsync(this.aliveId);
-    const state = await this.adapter.getForeignStateAsync(this.aliveId);
-    this.setAlive(!!state?.val);
+    const alive = await this.client.watch();
+    // A live stateChange is newer than the initial snapshot.
+    if (!this.closed && !this.aliveKnown) {
+      this.setAlive(alive);
+    }
   }
 
   /** Returns the value of the `bluetoothBinding` setting this scanner serves. */
@@ -634,7 +669,7 @@ export class BleGatewayBluetoothScanner implements BleGatewayScannerInterfaces {
     }
     if (!this.closed) {
       // `alive` is refreshed periodically and deleted (null) when it expires.
-      this.setAlive(!!state?.val);
+      this.setAlive(state?.val === true);
     }
     return true;
   }
@@ -908,6 +943,9 @@ export class BleGatewayBluetoothScanner implements BleGatewayScannerInterfaces {
           { fields: { characteristics: characteristics.size } },
         );
       } catch (error) {
+        if (!this.closed) {
+          logGattInventory(this.diagnosticLogger, connection.characteristics);
+        }
         logBluetoothDiagnostic(
           this.diagnosticLogger,
           "gatt.discovery",
@@ -980,6 +1018,13 @@ export class BleGatewayBluetoothScanner implements BleGatewayScannerInterfaces {
       discoverTimeoutMs: this.discoverTimeoutMs,
       connectTimeoutMs: this.connectTimeoutMs,
       mtu: REQUESTED_ATT_MTU,
+      // Avoid parallel discovery of unrelated services on gateways supporting
+      // targeted discovery. Older gateways ignore these fields; the strict
+      // service/characteristic checks below still apply to their responses.
+      serviceUuid: SERVICE_UUID,
+      characteristicUuids: CHANNELS.map((channel) =>
+        normalizeUuid(BLUETOOTH_CHARACTERISTICS[channel]),
+      ),
     });
     // The gateway cannot cancel a running connect. If the scanner closes
     // meanwhile, close the late connection as soon as it arrives.

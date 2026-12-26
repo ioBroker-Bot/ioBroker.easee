@@ -66,6 +66,12 @@ export interface BluetoothClientOptions extends BluetoothClientCallbacks {
   readonly discoveryTimeoutMs?: number;
   readonly requestTimeoutMs?: number;
   readonly setupTimeoutMs?: number;
+  /** Serialize subscription operations for transports with a single GATT queue. */
+  readonly serializeNotificationSetup?: boolean;
+  /** Bound the write separately, then allow the full response timeout. */
+  readonly writeTimeoutMs?: number;
+  /** Skip new attempts while the transport owner is known to be unavailable. */
+  readonly canConnect?: () => boolean;
   readonly maxCandidatesPerDevice?: number;
   /** Receives identifier-free BLE phase logs through the adapter debug logger. */
   readonly diagnosticLogger?: BluetoothDiagnosticLogger;
@@ -162,6 +168,9 @@ export class BluetoothClient {
   private readonly discoveryTimeoutMs: number;
   private readonly requestTimeoutMs: number;
   private readonly setupTimeoutMs: number;
+  private readonly serializeNotificationSetup: boolean;
+  private readonly writeTimeoutMs?: number;
+  private readonly canConnect?: () => boolean;
   private readonly maxCandidatesPerDevice: number;
   private readonly callbacks: BluetoothClientCallbacks;
   private readonly timers: BluetoothTimerApi;
@@ -209,6 +218,13 @@ export class BluetoothClient {
       options.setupTimeoutMs ?? 15000,
       "BLE setup timeout",
     );
+    this.serializeNotificationSetup =
+      options.serializeNotificationSetup ?? false;
+    this.writeTimeoutMs =
+      options.writeTimeoutMs === undefined
+        ? undefined
+        : validateTimeoutMs(options.writeTimeoutMs, "BLE write timeout");
+    this.canConnect = options.canConnect;
     this.maxCandidatesPerDevice = options.maxCandidatesPerDevice ?? 8;
     this.diagnosticLogger = options.diagnosticLogger;
     this.callbacks = {
@@ -325,10 +341,9 @@ export class BluetoothClient {
    */
   resetReconnectAttempts(): void {
     for (const { serial } of this.devices) {
-      if (
-        !this.connections.has(serial) &&
-        !this.attemptingDevices.has(serial)
-      ) {
+      // Even if an old attempt is still running, a recovered transport must
+      // have a fresh budget once it finishes. Its finally block leaves this reset intact.
+      if (!this.connections.has(serial)) {
         this.connectionAttempts.delete(serial);
       }
     }
@@ -382,7 +397,7 @@ export class BluetoothClient {
       ),
     );
     for (const config of this.devices) {
-      if (this.stopping) {
+      if (this.stopping || this.canConnect?.() === false) {
         return;
       }
       if (
@@ -462,7 +477,9 @@ export class BluetoothClient {
       if (!this.stopping) {
         this.emitStatus(config, "disconnected", errorFrom(error), {
           ...attemptMetadata,
-          retryExhausted: attempt === MAX_CONNECTION_ATTEMPTS,
+          retryExhausted:
+            this.connectionAttempts.get(config.serial) ===
+            MAX_CONNECTION_ATTEMPTS,
         });
       }
       return;
@@ -483,7 +500,9 @@ export class BluetoothClient {
             : "Matching BLE advertisements were not connectable; open the charger's Bluetooth window and retry";
       this.emitStatus(config, "disconnected", new Error(reason), {
         ...attemptMetadata,
-        retryExhausted: attempt === MAX_CONNECTION_ATTEMPTS,
+        retryExhausted:
+          this.connectionAttempts.get(config.serial) ===
+          MAX_CONNECTION_ATTEMPTS,
       });
       return;
     }
@@ -533,7 +552,9 @@ export class BluetoothClient {
           ),
         {
           ...attemptMetadata,
-          retryExhausted: attempt === MAX_CONNECTION_ATTEMPTS,
+          retryExhausted:
+            this.connectionAttempts.get(config.serial) ===
+            MAX_CONNECTION_ATTEMPTS,
         },
       );
     }
@@ -609,49 +630,55 @@ export class BluetoothClient {
     this.connecting.add(connection);
     link.onDisconnect(() => this.handleDisconnect(connection));
     try {
-      await Promise.all(
-        CHANNELS.map((channel) => {
-          const setupStartedAt = bluetoothDiagnosticNow();
-          logBluetoothDiagnostic(
-            this.diagnosticLogger,
-            "client.notification_setup",
-            "started",
-            { fields: { channel } },
-          );
-          return this.withTimeout(
-            link.subscribe(channel, (data) =>
-              this.handleNotification(connection, channel, data),
+      const subscribe = (channel: BluetoothChannel): Promise<void> => {
+        const setupStartedAt = bluetoothDiagnosticNow();
+        logBluetoothDiagnostic(
+          this.diagnosticLogger,
+          "client.notification_setup",
+          "started",
+          { fields: { channel } },
+        );
+        return this.withTimeout(
+          link.subscribe(channel, (data) =>
+            this.handleNotification(connection, channel, data),
+          ),
+          this.setupTimeoutMs,
+          "Timed out setting up BLE notifications",
+          cancellation,
+        ).then(
+          () =>
+            logBluetoothDiagnostic(
+              this.diagnosticLogger,
+              "client.notification_setup",
+              "completed",
+              {
+                durationMs: bluetoothDiagnosticNow() - setupStartedAt,
+                fields: { channel },
+              },
             ),
-            this.setupTimeoutMs,
-            "Timed out setting up BLE notifications",
-            cancellation,
-          ).then(
-            () =>
-              logBluetoothDiagnostic(
-                this.diagnosticLogger,
-                "client.notification_setup",
-                "completed",
-                {
-                  durationMs: bluetoothDiagnosticNow() - setupStartedAt,
-                  fields: { channel },
-                },
-              ),
-            (error: unknown) => {
-              logBluetoothDiagnostic(
-                this.diagnosticLogger,
-                "client.notification_setup",
-                "failed",
-                {
-                  durationMs: bluetoothDiagnosticNow() - setupStartedAt,
-                  error,
-                  fields: { channel },
-                },
-              );
-              throw error;
-            },
-          );
-        }),
-      );
+          (error: unknown) => {
+            logBluetoothDiagnostic(
+              this.diagnosticLogger,
+              "client.notification_setup",
+              "failed",
+              {
+                durationMs: bluetoothDiagnosticNow() - setupStartedAt,
+                error,
+                fields: { channel },
+              },
+            );
+            throw error;
+          },
+        );
+      };
+      if (this.serializeNotificationSetup) {
+        for (const channel of CHANNELS) {
+          this.assertConnected(connection);
+          await subscribe(channel);
+        }
+      } else {
+        await Promise.all(CHANNELS.map(subscribe));
+      }
       const handshake = new BluetoothHandshake(config.pin);
       const firstReply = await this.runHelloRound(
         connection,
@@ -885,7 +912,9 @@ export class BluetoothClient {
       );
       throw pairingError;
     } finally {
-      this.resumeNotificationTimeout(connection);
+      if (this.writeTimeoutMs === undefined) {
+        this.resumeNotificationTimeout(connection);
+      }
     }
   }
 
@@ -933,17 +962,33 @@ export class BluetoothClient {
           )
         : reply;
     let writeOutcome: "pending" | "completed" | "failed" = "pending";
-    const write = Promise.resolve()
-      .then(() => this.writeWithPairRetry(connection, channel, payload))
-      .then(
-        () => {
-          writeOutcome = "completed";
-        },
-        (error: unknown) => {
-          writeOutcome = "failed";
-          throw error;
-        },
-      );
+    const writeOperation = Promise.resolve().then(() =>
+      this.writeWithPairRetry(connection, channel, payload),
+    );
+    const write = (
+      this.writeTimeoutMs === undefined
+        ? writeOperation
+        : this.withTimeout(
+            writeOperation,
+            this.writeTimeoutMs,
+            `Timed out writing BLE ${channel} request`,
+            connection.cancellation,
+          )
+    ).then(
+      () => {
+        writeOutcome = "completed";
+        // Register the listener before writing so even replies delivered before
+        // the write acknowledgement are captured. Start the timeout only if
+        // that reply is still outstanding.
+        if (this.writeTimeoutMs !== undefined) {
+          this.resumeNotificationTimeout(connection);
+        }
+      },
+      (error: unknown) => {
+        writeOutcome = "failed";
+        throw error;
+      },
+    );
     const exchangeStartedAt = bluetoothDiagnosticNow();
     const exchange = Promise.all([write, trackedReply])
       .then(([, data]) => data)
@@ -999,7 +1044,9 @@ export class BluetoothClient {
     return new Promise((resolve, reject) => {
       const pending: PendingNotification = { channel, resolve, reject };
       connection.pending = pending;
-      this.startNotificationTimeout(connection, pending);
+      if (this.writeTimeoutMs === undefined) {
+        this.startNotificationTimeout(connection, pending);
+      }
     });
   }
 

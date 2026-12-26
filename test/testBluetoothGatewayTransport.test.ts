@@ -52,6 +52,7 @@ interface SentCommand {
   readonly instance: string;
   readonly command: string;
   readonly message: Record<string, unknown>;
+  readonly timeout?: number;
 }
 
 /** The adapter side the client helper talks to, answering like ble-gateway. */
@@ -67,8 +68,16 @@ class FakeGatewayAdapter {
   };
   readonly subscribeForeignStatesAsync = sinon.stub().resolves();
   readonly unsubscribeForeignStatesAsync = sinon.stub().resolves();
-  readonly setTimeout = testTimers.setTimeout;
-  readonly clearTimeout = testTimers.clearTimeout;
+
+  setTimeout(callback: () => void, timeoutMs: number): ioBroker.Timeout {
+    return setTimeout(callback, timeoutMs) as unknown as ioBroker.Timeout;
+  }
+
+  clearTimeout(timer: ioBroker.Timeout | undefined): void {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
 
   getForeignStateAsync(): Promise<{ val: unknown }> {
     return Promise.resolve({ val: this.alive });
@@ -79,9 +88,15 @@ class FakeGatewayAdapter {
     command: string,
     message: unknown,
     callback?: (result: unknown) => void,
+    options?: { timeout?: number },
   ): void {
     const payload = (message ?? {}) as Record<string, unknown>;
-    this.sent.push({ instance, command, message: payload });
+    this.sent.push({
+      instance,
+      command,
+      message: payload,
+      timeout: options?.timeout,
+    });
     const handler = this.handlers.get(command);
     const answer = handler ? handler(payload) : {};
     if (answer === NO_ANSWER) {
@@ -169,16 +184,18 @@ interface Harness {
 
 const scanners: BleGatewayBluetoothScanner[] = [];
 
-async function createHarness(alive = true): Promise<Harness> {
+async function createHarness(
+  alive = true,
+  debug?: (message: string) => void,
+): Promise<Harness> {
   const gateway = new FakeGatewayAdapter();
   gateway.alive = alive;
   const client = new BleGatewayClient(gateway, GATEWAY);
   const scanner = new BleGatewayBluetoothScanner(
     client,
-    gateway,
     GATEWAY,
     testTimers,
-    undefined,
+    debug ? { debug } : undefined,
     { connectRetryDelayMs: 1 },
   );
   scanners.push(scanner);
@@ -198,6 +215,7 @@ function pushPacket(
   },
 ): void {
   client.handleMessage({
+    from: `system.adapter.${GATEWAY}`,
     command: "blePacket",
     message: {
       subscriptionId,
@@ -328,7 +346,6 @@ describe("ble-gateway Bluetooth transport", () => {
       gateway.alive = false;
       const scanner = new BleGatewayBluetoothScanner(
         new BleGatewayClient(gateway, GATEWAY),
-        gateway,
         GATEWAY,
         testTimers,
       );
@@ -515,6 +532,9 @@ describe("ble-gateway Bluetooth transport", () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(harness.gateway.commands("subscribe")).to.deep.equal([]);
       harness.gateway.alive = true;
+      harness.client.handleStateChange(ALIVE_ID, {
+        val: true,
+      } as ioBroker.State);
       harness.scanner.handleStateChange(ALIVE_ID, {
         val: true,
       } as ioBroker.State);
@@ -568,6 +588,10 @@ describe("ble-gateway Bluetooth transport", () => {
           connectTimeoutMs: 15000,
           // the HELLO in one write, as on the Raw HCI binding
           mtu: 333,
+          serviceUuid: SERVICE,
+          characteristicUuids: Object.values(BLUETOOTH_CHARACTERISTICS).map(
+            (uuid) => uuid.replace(/-/g, ""),
+          ),
         },
       ]);
       expect(link).not.to.have.property("pair");
@@ -603,6 +627,71 @@ describe("ble-gateway Bluetooth transport", () => {
           { serviceUuid: "1800", uuid: "2a00", properties: ["read"] },
         ]),
       ).to.throw(`BLE service ${BLUETOOTH_SERVICE_UUID}`);
+    });
+
+    it("rejects duplicated vendor characteristics assigned to the wrong service by a legacy gateway", async () => {
+      const harness = await createHarness();
+      const candidate = await discoverCharger(harness);
+      const wrongService = easeeCharacteristics().map((characteristic) => ({
+        ...characteristic,
+        serviceUuid: "1800",
+      }));
+      answerGattConnect(harness.gateway, "wrong-service", [
+        { serviceUuid: SERVICE, uuid: "2a00", properties: ["read"] },
+        ...wrongService,
+        ...wrongService,
+        ...wrongService,
+      ]);
+      await expectRejected(
+        harness.scanner.connect(candidate),
+        `Expected exactly one BLE characteristic ${BLUETOOTH_CHARACTERISTICS.hello}; found 0`,
+      );
+      expect(harness.gateway.commands("gattSubscribe")).to.deep.equal([]);
+      expect(harness.gateway.commands("gattWrite")).to.deep.equal([]);
+      expect(harness.gateway.commands("gattDisconnect")).to.deep.equal([
+        { connectionId: "wrong-service" },
+      ]);
+    });
+
+    it("reports a sanitized GATT inventory when the HELLO characteristic is missing", async () => {
+      const logs: string[] = [];
+      const harness = await createHarness(true, (message) =>
+        logs.push(message),
+      );
+      const candidate = await discoverCharger(harness);
+      const inventory = easeeCharacteristics({}, ["hello"]);
+      inventory.push({
+        serviceUuid: "not-a-uuid-secret",
+        uuid: "also-not-a-uuid-secret",
+        properties: ["secret-value"],
+      });
+      answerGattConnect(harness.gateway, "inventory", inventory);
+      await expectRejected(
+        harness.scanner.connect(candidate),
+        `Expected exactly one BLE characteristic ${BLUETOOTH_CHARACTERISTICS.hello}; found 0`,
+      );
+      const lines = logs.filter((log) =>
+        log.includes("stage=gatt.characteristic_inventory"),
+      );
+      expect(lines).to.have.length(inventory.length);
+      expect(
+        lines.some(
+          (line) =>
+            line.includes("service=u-1800") &&
+            line.includes("characteristic=u-2a00"),
+        ),
+      ).to.equal(true);
+      expect(
+        lines.some(
+          (line) =>
+            line.includes("service=invalid") &&
+            line.includes("characteristic=invalid"),
+        ),
+      ).to.equal(true);
+      expect(lines.join("\n")).not.to.contain("secret");
+      expect(harness.gateway.commands("gattDisconnect")).to.deep.equal([
+        { connectionId: "inventory" },
+      ]);
     });
 
     it("retries once when the controller drops the link while it is set up", async () => {
@@ -666,6 +755,7 @@ describe("ble-gateway Bluetooth transport", () => {
     it("refuses to connect while the gateway does not run", async () => {
       const harness = await createHarness();
       const candidate = await discoverCharger(harness);
+      harness.client.handleStateChange(ALIVE_ID, null);
       harness.scanner.handleStateChange(ALIVE_ID, null);
 
       await expectRejected(
@@ -705,6 +795,7 @@ describe("ble-gateway Bluetooth transport", () => {
         },
       ]);
       harness.client.handleMessage({
+        from: `system.adapter.${GATEWAY}`,
         command: "gattNotify",
         message: {
           connectionId: "c1",
@@ -773,6 +864,7 @@ describe("ble-gateway Bluetooth transport", () => {
       expect(error.message).to.contain("CCCD");
 
       harness.client.handleMessage({
+        from: `system.adapter.${GATEWAY}`,
         command: "gattNotify",
         message: {
           connectionId: "c1",
@@ -804,6 +896,7 @@ describe("ble-gateway Bluetooth transport", () => {
         { connectionId: "c1", characteristic, service: SERVICE, passive: true },
       ]);
       harness.client.handleMessage({
+        from: `system.adapter.${GATEWAY}`,
         command: "gattNotify",
         message: {
           connectionId: "c1",
@@ -835,6 +928,7 @@ describe("ble-gateway Bluetooth transport", () => {
       link.onDisconnect(onDisconnect);
 
       harness.client.handleMessage({
+        from: `system.adapter.${GATEWAY}`,
         command: "gattDisconnected",
         message: { connectionId: "c1", reason: "19" },
       } as unknown as ioBroker.Message);
@@ -939,5 +1033,302 @@ describe("ble-gateway Bluetooth transport", () => {
         { connectionId: "late" },
       ]);
     });
+  });
+});
+
+describe("ble-gateway client lifecycle", () => {
+  const address = "aa:bb:cc:dd:ee:01";
+  const result = (
+    connectionId: string,
+  ): {
+    connectionId: string;
+    address: string;
+    characteristics: ReturnType<typeof easeeCharacteristics>;
+  } => ({
+    connectionId,
+    address,
+    characteristics: easeeCharacteristics(),
+  });
+
+  it("allows a queued connection to arrive after the former 45 second limit", async () => {
+    const gateway = new FakeGatewayAdapter();
+    const client = new BleGatewayClient(gateway, GATEWAY);
+    const answer = deferred<unknown>();
+    gateway.handlers.set("gattConnect", () => answer.promise);
+    const clock = sinon.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout"],
+    });
+    try {
+      const connected = client.gattConnect(address);
+      await clock.tickAsync(46_000);
+      expect(
+        gateway.sent.find((c) => c.command === "gattConnect")?.timeout,
+      ).to.equal(195_000);
+      answer.resolve(result("queued"));
+      expect((await connected).id).to.equal("queued");
+      expect(gateway.commands("gattDisconnect")).to.deep.equal([]);
+      await client.destroy();
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("cleans up an orphan reply after timeout without closing a newer link", async () => {
+    const gateway = new FakeGatewayAdapter();
+    const client = new BleGatewayClient(gateway, GATEWAY);
+    const answer = deferred<unknown>();
+    gateway.handlers.set("gattConnect", () => answer.promise);
+    const clock = sinon.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout"],
+    });
+    try {
+      const timeout = expectRejected(client.gattConnect(address), "75000 ms");
+      await clock.tickAsync(76_000);
+      await timeout;
+      gateway.handlers.set("gattConnect", () => result("newer"));
+      const active = await client.gattConnect(address);
+      answer.resolve(result("old"));
+      await clock.tickAsync(0);
+      expect(gateway.commands("gattDisconnect")).to.deep.equal([
+        { connectionId: "old" },
+      ]);
+      expect(active.isOpen()).to.equal(true);
+      await client.destroy();
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("never disconnects an ID reused after a gateway restart", async () => {
+    const gateway = new FakeGatewayAdapter();
+    const client = new BleGatewayClient(gateway, GATEWAY);
+    const answer = deferred<unknown>();
+    gateway.handlers.set("gattConnect", () => answer.promise);
+    const clock = sinon.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout"],
+    });
+    try {
+      const old = expectRejected(client.gattConnect(address), "stopped");
+      await clock.tickAsync(0);
+      client.handleStateChange(ALIVE_ID, null);
+      await old;
+      client.handleStateChange(ALIVE_ID, { val: true } as ioBroker.State);
+      gateway.handlers.set("gattConnect", () => result("reuse"));
+      const active = await client.gattConnect(address);
+      answer.resolve(result("reuse"));
+      await clock.tickAsync(0);
+      expect(gateway.commands("gattDisconnect")).to.deep.equal([]);
+      expect(active.isOpen()).to.equal(true);
+      await client.destroy();
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("cancels pending connection requests immediately on destroy and disconnects late success", async () => {
+    const gateway = new FakeGatewayAdapter();
+    const client = new BleGatewayClient(gateway, GATEWAY);
+    const answer = deferred<unknown>();
+    gateway.handlers.set("gattConnect", () => answer.promise);
+    gateway.handlers.set("unsubscribe", () => NO_ANSWER);
+    const clock = sinon.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout"],
+    });
+    try {
+      const connecting = expectRejected(
+        client.gattConnect(address),
+        "destroyed",
+      );
+      await clock.tickAsync(0);
+      await client.destroy();
+      await connecting;
+      answer.resolve(result("late"));
+      await clock.tickAsync(0);
+      expect(gateway.commands("gattDisconnect")).to.deep.equal([
+        { connectionId: "late" },
+      ]);
+      expect(clock.countTimers()).to.equal(0);
+      await expectRejected(client.gattConnect(address), "destroyed");
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("ignores forged messages and malformed packets and notification data", async () => {
+    const gateway = new FakeGatewayAdapter();
+    const client = new BleGatewayClient(gateway, GATEWAY);
+    const listener = sinon.stub();
+    await client.subscribe("valid", { macs: [address] }, listener);
+    const packet = {
+      subscriptionId: "valid",
+      address,
+      addressType: "public",
+      rssi: -60,
+      ts: Date.now(),
+    };
+    function send(from: string, command: string, message: unknown): boolean {
+      return client.handleMessage({
+        from,
+        command,
+        message,
+      } as ioBroker.Message);
+    }
+    const sender = `system.adapter.${GATEWAY}`;
+    expect(send("system.adapter.ble-gateway.1", "blePacket", packet)).to.equal(
+      false,
+    );
+    expect(send(sender, "blePacket", { ...packet, serviceUuids: 3 })).to.equal(
+      true,
+    );
+    expect(
+      send(sender, "blePacket", { ...packet, manufacturerData: "xyz" }),
+    ).to.equal(true);
+    expect(send(sender, "blePacket", null)).to.equal(true);
+    expect(
+      send(sender, "blePacket", { ...packet, receivers: [null] }),
+    ).to.equal(true);
+    expect(listener.called).to.equal(false);
+    const receivers = [{ radio: "local", rssi: -60, ts: packet.ts }];
+    expect(
+      send(sender, "blePacket", { ...packet, radio: "local", receivers }),
+    ).to.equal(true);
+    expect(listener.calledOnce).to.equal(true);
+    expect(listener.firstCall.args[0]).to.include({ radio: "local" });
+    expect(listener.firstCall.args[0].receivers).to.deep.equal(receivers);
+    gateway.handlers.set("gattConnect", () => result("active"));
+    const conn = await client.gattConnect(address);
+    const notify = sinon.stub();
+    await conn.subscribe("fff1", notify);
+    expect(
+      send("system.adapter.ble-gateway.1", "gattDisconnected", {
+        connectionId: "active",
+      }),
+    ).to.equal(false);
+    expect(conn.isOpen()).to.equal(true);
+    expect(
+      send(sender, "gattNotify", {
+        connectionId: "active",
+        characteristic: "fff1",
+        data: "xyz",
+      }),
+    ).to.equal(true);
+    expect(notify.called).to.equal(false);
+    expect(
+      send(sender, "gattNotify", {
+        connectionId: "active",
+        characteristic: "fff1",
+        data: "a1",
+      }),
+    ).to.equal(true);
+    expect(notify.calledOnce).to.equal(true);
+    await client.destroy();
+  });
+
+  it("drops a registration that succeeds after unsubscribe or unload", async () => {
+    const gateway = new FakeGatewayAdapter();
+    const client = new BleGatewayClient(gateway, GATEWAY);
+    const answer = deferred<unknown>();
+    gateway.handlers.set("subscribe", () => answer.promise);
+    const clock = sinon.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout"],
+    });
+    try {
+      const subscribing = client.subscribe(
+        "late-sub",
+        { macs: [address] },
+        sinon.stub(),
+      );
+      await clock.tickAsync(0);
+      await client.unsubscribe("late-sub");
+      await client.destroy();
+      await subscribing;
+      answer.resolve({ ok: true });
+      await clock.tickAsync(0);
+      expect(gateway.commands("unsubscribe")).to.deep.equal([
+        { subscriptionId: "late-sub" },
+        {},
+        { subscriptionId: "late-sub" },
+      ]);
+      expect(clock.countTimers()).to.equal(0);
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("retries a transient watch registration failure and reports a valid snapshot", async () => {
+    const gateway = new FakeGatewayAdapter();
+    gateway.subscribeForeignStatesAsync
+      .onFirstCall()
+      .rejects(new Error("not available"));
+    const client = new BleGatewayClient(gateway, GATEWAY);
+    const clock = sinon.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout"],
+    });
+    try {
+      const watching = client.watch();
+      await clock.tickAsync(1000);
+      expect(await watching).to.equal(true);
+      expect(gateway.subscribeForeignStatesAsync.callCount).to.equal(2);
+      await client.destroy();
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("fails explicitly after bounded watch retries instead of misreporting running", async () => {
+    const gateway = new FakeGatewayAdapter();
+    gateway.subscribeForeignStatesAsync.rejects(new Error("not available"));
+    const client = new BleGatewayClient(gateway, GATEWAY);
+    const clock = sinon.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout"],
+    });
+    try {
+      const watching = expectRejected(client.watch(), "registration failed");
+      await clock.tickAsync(2000);
+      await watching;
+      expect(client.isGatewayAlive()).to.equal(false);
+      expect(gateway.subscribeForeignStatesAsync.callCount).to.equal(3);
+      await client.destroy();
+      expect(clock.countTimers()).to.equal(0);
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("ignores an initial watch snapshot that arrives after its timeout", async () => {
+    const gateway = new FakeGatewayAdapter();
+    const client = new BleGatewayClient(gateway, GATEWAY);
+    const state = deferred<{ val: unknown }>();
+    sinon.stub(gateway, "getForeignStateAsync").returns(state.promise);
+    const clock = sinon.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout"],
+    });
+    try {
+      const watching = client.watch();
+      await clock.tickAsync(5000);
+      expect(await watching).to.equal(false);
+      state.resolve({ val: true });
+      await clock.tickAsync(0);
+      expect(client.isGatewayAlive()).to.equal(false);
+      client.handleStateChange(ALIVE_ID, { val: true } as ioBroker.State);
+      expect(client.isGatewayAlive()).to.equal(true);
+      await client.destroy();
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("unsubscribes a foreign-state watch whose registration finishes after destroy", async () => {
+    const gateway = new FakeGatewayAdapter();
+    const client = new BleGatewayClient(gateway, GATEWAY);
+    const answer = deferred<void>();
+    gateway.subscribeForeignStatesAsync.returns(answer.promise);
+    const watching = client.watch();
+    await client.destroy();
+    await watching;
+    answer.resolve(undefined);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(gateway.unsubscribeForeignStatesAsync.callCount).to.equal(2);
   });
 });

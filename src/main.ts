@@ -570,6 +570,7 @@ class Easee extends Adapter {
   bluetoothWritesInFlight = 0;
   bluetoothReconnectInFlight = false;
   bluetoothReconnectDelay = 10000;
+  private bluetoothReconnectGeneration = 0;
   bluetoothStartupComplete = false;
   bluetoothDeviceManagement!: EaseeBluetoothDeviceManagement;
   bluetoothConfigMutation: Promise<void> = Promise.resolve();
@@ -1456,7 +1457,13 @@ class Easee extends Adapter {
         onStatus: (event) => this.handleBluetoothStatus(event),
         // The gateway runs the connects of all its clients one after the other.
         ...(scanner instanceof BleGatewayBluetoothScanner
-          ? { setupTimeoutMs: BLE_GATEWAY_SETUP_TIMEOUT_MS }
+          ? {
+              setupTimeoutMs: BLE_GATEWAY_SETUP_TIMEOUT_MS,
+              serializeNotificationSetup: true,
+              // Bound long writes separately from the 5-second notification wait.
+              writeTimeoutMs: 20000,
+              canConnect: () => scanner.isGatewayRunning(),
+            }
           : {}),
       };
       this.bluetoothClient = new BluetoothClient(
@@ -1515,7 +1522,6 @@ class Easee extends Adapter {
     const client = new BleGatewayClient(this, gateway);
     const scanner = new BleGatewayBluetoothScanner(
       client,
-      this,
       gateway,
       timers,
       diagnosticLogger,
@@ -1547,7 +1553,7 @@ class Easee extends Adapter {
    */
   private handleBleGatewayRunning(gateway: string): void {
     const client = this.bluetoothClient;
-    if (this.unloading || !this.bluetoothStartupComplete || !client) {
+    if (this.unloading || !client) {
       return;
     }
     if ([...this.bluetoothConnections.values()].every(Boolean)) {
@@ -1557,6 +1563,7 @@ class Easee extends Adapter {
       `${gateway} is running again; reconnecting the Bluetooth chargers.`,
     );
     client.resetReconnectAttempts();
+    this.bluetoothReconnectGeneration++;
     this.bluetoothReconnectDelay = 10000;
     if (this.bluetoothReconnectTimer) {
       // Replace a long back-off delay from while the gateway was down.
@@ -2207,6 +2214,7 @@ class Easee extends Adapter {
       this.bluetoothReconnectTimer ||
       this.bluetoothReconnectInFlight ||
       this.bluetoothManualScanInFlight ||
+      this.bleGatewayScanner?.isGatewayRunning() === false ||
       !this.bluetoothClient.hasReconnectAttemptsRemaining() ||
       [...this.bluetoothConnections.values()].every(Boolean)
     ) {
@@ -2214,6 +2222,7 @@ class Easee extends Adapter {
     }
 
     const delay = this.bluetoothReconnectDelay;
+    const generation = this.bluetoothReconnectGeneration;
     this.bluetoothReconnectTimer = this.setTimeout(() => {
       this.bluetoothReconnectTimer = null;
       const client = this.bluetoothClient;
@@ -2222,6 +2231,7 @@ class Easee extends Adapter {
       }
       if (
         this.bluetoothManualScanInFlight ||
+        this.bleGatewayScanner?.isGatewayRunning() === false ||
         !client.hasReconnectAttemptsRemaining()
       ) {
         return;
@@ -2244,7 +2254,11 @@ class Easee extends Adapter {
           ) {
             this.bluetoothReconnectDelay = 10000;
           } else if (client.hasReconnectAttemptsRemaining()) {
-            this.bluetoothReconnectDelay = Math.min(delay * 2, 300000);
+            // The gateway may have come back during this attempt and reset
+            // backoff. Do not overwrite that new delay with a stale one.
+            if (this.bluetoothReconnectGeneration === generation) {
+              this.bluetoothReconnectDelay = Math.min(delay * 2, 300000);
+            }
             this.scheduleBluetoothReconnect();
           }
         });

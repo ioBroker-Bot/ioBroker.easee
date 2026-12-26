@@ -106,7 +106,9 @@ install and start a ble-gateway instance, then select **Via ble-gateway
 adapter** as the **Bluetooth connection method** on the **Advanced Bluetooth
 functions** tab and choose the **BLE gateway instance** (default
 `ble-gateway.0`). **Automatic** never selects the gateway; it is only used when
-selected explicitly. Use ble-gateway 0.2.0 or newer: older versions lack the
+selected explicitly. Use a ble-gateway release supporting targeted GATT discovery
+(`gattTargetedDiscovery`) for local-controller connections. Version 0.2.0 is the
+minimum for the original protocol features. Older versions lack the
 ATT MTU request, ATT error reporting and notifications without CCCD that the
 first handshake with an Easee charger relies on (see the limits below).
 
@@ -114,13 +116,26 @@ With the gateway selected, the adapter opens no Bluetooth controller itself and
 loads neither Noble nor `dbus-next`. It asks the gateway for advertisements
 with the Easee service UUID or the charger's serial number as its name (the
 manual search also asks for Easee's manufacturer ID 3118) and lets the gateway
-connect to the charger. The Bluetooth status shows whether the gateway instance
+connect to the charger. When supported by the gateway, the adapter requests
+only the Easee GATT service and its four required characteristics, avoiding
+incorrect service assignments during full discovery. Older gateways ignore the
+optional discovery filters; their responses are still checked strictly and
+misassigned or missing characteristics cause the connection attempt to fail. The
+new targeted discovery option uses the gateway's local Bluetooth controller;
+remote-only radio connections are not supported by this option.
+The Bluetooth status shows whether the gateway instance
 is running, not the state of its controller; see the gateway's own states for
 that. Connections wait for the gateway: it connects to one device at a time for
-all its client adapters, so the adapter allows up to 70 seconds for a charger
+all its client adapters, so the adapter allows up to 100 seconds for a charger
 connection instead of 15. When the gateway stops, open charger connections are
 reported as lost; when it runs again, chargers that used up their three
-attempts meanwhile get new ones.
+attempts meanwhile get new ones, even if a failed attempt was still in progress
+when the gateway restarted. Notification setup and handshake writes account for
+the gateway's sequential GATT processing. The client closes a connection whose
+successful reply arrives after the request timed out. The gateway has no
+individual connect cancellation command; replies delayed beyond the bounded
+callback grace period, or after the adapter process stops, still depend on the
+gateway's owner cleanup or a subsequent reconnect.
 
 Limits of the gateway path:
 
