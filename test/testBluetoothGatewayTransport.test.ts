@@ -67,6 +67,8 @@ class FakeGatewayAdapter {
   };
   readonly subscribeForeignStatesAsync = sinon.stub().resolves();
   readonly unsubscribeForeignStatesAsync = sinon.stub().resolves();
+  readonly setTimeout = testTimers.setTimeout;
+  readonly clearTimeout = testTimers.clearTimeout;
 
   getForeignStateAsync(): Promise<{ val: unknown }> {
     return Promise.resolve({ val: this.alive });
