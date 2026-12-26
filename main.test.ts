@@ -416,6 +416,89 @@ describe("Bluetooth startup shutdown races", () => {
   });
 });
 
+describe("Bluetooth connection and polling", () => {
+  afterEach(() => sinon.restore());
+
+  it("reports connected only while all configured chargers are connected", () => {
+    const adapter = createBluetoothStartupHarness();
+    adapter.configuredBluetoothChargers.push({
+      serialNumber: "EMX67890",
+      pin: "1234",
+      name: "Second charger",
+    });
+    adapter.bluetoothPauseRestore = new Map();
+    adapter.bluetoothDisconnectWaiters = new Map();
+    adapter.cancelBluetoothCircuitWrites = sinon.stub();
+    const status = (
+      serial: string,
+      value: "connected" | "disconnected",
+    ): void =>
+      adapter.handleBluetoothStatus({ serial, name: serial, status: value });
+    const instanceStates = (): boolean[] =>
+      adapter.setStateAsync
+        .getCalls()
+        .filter(
+          (call: sinon.SinonSpyCall) => call.args[0] === "info.connection",
+        )
+        .map((call: sinon.SinonSpyCall) => call.args[1]);
+
+    status("EMX12345", "connected");
+    expect(
+      adapter.setStateAsync.calledWith(
+        "EMX12345.info.bluetoothConnection",
+        true,
+        true,
+      ),
+    ).to.equal(true);
+    status("EMX67890", "connected");
+    status("EMX12345", "disconnected");
+    expect(
+      adapter.setStateAsync.calledWith(
+        "EMX12345.info.bluetoothConnection",
+        false,
+        true,
+      ),
+    ).to.equal(true);
+    status("EMX12345", "connected");
+    expect(instanceStates()).to.deep.equal([false, true, false, true]);
+  });
+
+  for (const [bluetoothInterval, expectedDelay] of [
+    [75, 75_000],
+    [undefined, 30_000],
+    [5, 30_000],
+  ] as const) {
+    it(`schedules Bluetooth polling after ${expectedDelay} ms with Bluetooth interval ${bluetoothInterval} and Cloud interval 900`, async () => {
+      const adapter = createBluetoothStartupHarness();
+      adapter.config.polltime = 900;
+      if (bluetoothInterval !== undefined) {
+        adapter.config.bluetoothPollInterval = bluetoothInterval;
+      }
+      createAdapter.Easee.prototype.configurePollInterval.call(adapter);
+      const poll = sinon.stub().resolves({});
+      adapter.bluetoothClient = { poll };
+      adapter.bluetoothConnections.set("EMX12345", true);
+      adapter.applyBluetoothPoll = sinon.stub().resolves();
+
+      await adapter.pollBluetoothChargers();
+
+      expect(poll.calledOnceWithExactly("EMX12345")).to.equal(true);
+      expect(
+        adapter.scheduleBluetoothPoll.calledOnceWithExactly(expectedDelay),
+      ).to.equal(true);
+    });
+  }
+
+  it("keeps the Cloud interval independent of the Bluetooth interval", () => {
+    const adapter = createAdapterHarness();
+    adapter.config = { polltime: 900, bluetoothPollInterval: 75 };
+
+    adapter.configurePollInterval();
+
+    expect(adapter.getCloudPollDelay()).to.equal(900_000);
+  });
+});
+
 describe("Bluetooth reconnect backoff", () => {
   afterEach(() => sinon.restore());
 
@@ -1326,7 +1409,7 @@ describe("Easee polling regressions", () => {
     ]);
   });
 
-  it("preserves the last online state when the observation is missing", async () => {
+  it("preserves both Cloud reachability states when the observation is missing", async () => {
     const adapter = createAdapterHarness();
     adapter.setNewStatusToCharger =
       createAdapter.Easee.prototype.setNewStatusToCharger;
@@ -1336,6 +1419,50 @@ describe("Easee polling regressions", () => {
     expect(
       adapter.setStateAsync.calledWith("charger.status.isOnline"),
     ).to.equal(false);
+    expect(adapter.setStateAsync.calledWith("charger.status.unreach")).to.equal(
+      false,
+    );
+  });
+
+  it("writes Cloud unreach as the inverse of REST and SignalR online observations", async () => {
+    const adapter = createAdapterHarness();
+    adapter.setNewStatusToCharger =
+      createAdapter.Easee.prototype.setNewStatusToCharger;
+
+    await adapter.setNewStatusToCharger(
+      { id: "charger", name: "Charger" },
+      { isOnline: true },
+      { isOnline: 100 },
+    );
+    expect(
+      adapter.setStateAsync.calledWithExactly(
+        "charger.status.isOnline",
+        true,
+        true,
+      ),
+    ).to.equal(true);
+    expect(
+      adapter.setStateAsync.calledWithExactly(
+        "charger.status.unreach",
+        false,
+        true,
+      ),
+    ).to.equal(true);
+
+    adapter.setStateAsync.resetHistory();
+    adapter.handleSignalRProductUpdate({
+      id: 250,
+      mid: "charger",
+      dataType: 2,
+      timestamp: new Date(200).toISOString(),
+      value: false,
+    });
+    await Promise.all([...adapter.observedStateWrites.values()]);
+
+    expect(adapter.setStateAsync.args).to.deep.equal([
+      ["charger.status.isOnline", false, true],
+      ["charger.status.unreach", true, true],
+    ]);
   });
 
   it("normalizes SignalR cable-lock events and isolates chargers", async () => {
@@ -1627,6 +1754,30 @@ describe("Easee polling regressions", () => {
     expect(
       adapter.setStateAsync.calledWith("charger.status.cableLocked"),
     ).to.equal(false);
+  });
+
+  it("creates Cloud unreach as a read-only maintenance indicator", async () => {
+    const adapter = createAdapterHarness();
+    const setObjectNotExistsAsync = sinon.stub().resolves();
+    adapter.setObjectNotExistsAsync = setObjectNotExistsAsync;
+    adapter.extendObjectAsync = sinon.stub().resolves();
+    adapter.subscribeStates = sinon.stub();
+
+    await adapter.setAllStatusObjects({ id: "charger", name: "Charger" });
+
+    expect(
+      setObjectNotExistsAsync.calledWith(
+        "charger.status.unreach",
+        sinon.match({
+          common: sinon.match({
+            type: "boolean",
+            role: "indicator.maintenance.unreach",
+            read: true,
+            write: false,
+          }),
+        }),
+      ),
+    ).to.equal(true);
   });
 
   it("creates and clears a read-only authorization token state", async () => {
@@ -3028,6 +3179,7 @@ describe("Easee polling regressions", () => {
         "charger.status.inVoltageT1T4",
         "charger.status.inVoltageT1T5",
         "charger.status.isOnline",
+        "charger.status.unreach",
         "charger.status.wiFiAPEnabled",
         "charger.status.TempMax",
         "charger.config.costPerKWh",
@@ -3185,6 +3337,7 @@ describe("Easee polling regressions", () => {
         "charger.status.authToken",
         "charger.status.authTokenName",
         "charger.status.cableLocked",
+        "charger.status.unreach",
         "charger.status.TempMax",
         "charger.config.costPerKWh",
         "charger.config.smartCharging",
