@@ -213,10 +213,6 @@ export interface BleGattConnectOptions {
      * smaller of this and the device's MTU, see `BleGattConnection.mtu`.
      */
     mtu?: number;
-    /** Optional targeted GATT service discovery; older gateways ignore this option. */
-    serviceUuid?: string;
-    /** Optional exact characteristics within the requested service. */
-    characteristicUuids?: string[];
     /**
      * Who connects (gateway 0.3.0): "local" for the gateway's own controller or the id of a
      * remote radio. Without it the gateway keeps to its own controller where that hears the
@@ -645,8 +641,6 @@ export class BleGatewayClient {
                 discoverTimeoutMs,
                 connectTimeoutMs,
                 ...(opts.mtu ? { mtu: opts.mtu } : {}),
-                ...(opts.serviceUuid !== undefined ? { serviceUuid: opts.serviceUuid } : {}),
-                ...(opts.characteristicUuids !== undefined ? { characteristicUuids: opts.characteristicUuids } : {}),
                 ...(opts.radio ? { radio: opts.radio } : {}),
                 ...(opts.writeAndSubscribe ? { writeAndSubscribe: true } : {}),
             },

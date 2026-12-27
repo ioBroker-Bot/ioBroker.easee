@@ -1220,6 +1220,39 @@ describe("ble-gateway client lifecycle", () => {
     characteristics: easeeCharacteristics(),
   });
 
+  it("forwards supported connection options but ignores obsolete discovery selectors", async () => {
+    const gateway = new FakeGatewayAdapter();
+    const client = new BleGatewayClient(gateway, GATEWAY);
+    gateway.handlers.set("gattConnect", () => result("full-discovery"));
+    try {
+      // A caller may still have the wider, unpublished options object at runtime.
+      const opts = {
+        discoverTimeoutMs: 12000,
+        connectTimeoutMs: 16000,
+        mtu: 333,
+        radio: "remote-1",
+        writeAndSubscribe: true,
+        serviceUuid: SERVICE,
+        characteristicUuids: [BLUETOOTH_CHARACTERISTICS.hello],
+      };
+      expect((await client.gattConnect(address, opts)).id).to.equal(
+        "full-discovery",
+      );
+      expect(gateway.commands("gattConnect")).to.deep.equal([
+        {
+          address,
+          discoverTimeoutMs: 12000,
+          connectTimeoutMs: 16000,
+          mtu: 333,
+          radio: "remote-1",
+          writeAndSubscribe: true,
+        },
+      ]);
+    } finally {
+      await client.destroy();
+    }
+  });
+
   it("allows a queued connection to arrive after the former 45 second limit", async () => {
     const gateway = new FakeGatewayAdapter();
     const client = new BleGatewayClient(gateway, GATEWAY);
