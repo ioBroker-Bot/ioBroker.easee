@@ -188,23 +188,31 @@ the same host, otherwise the enabled local gateway with the lowest instance numb
 A temporarily offline enabled gateway is awaited, not bypassed with direct Bluetooth.
 The **Preferred BLE gateway instance** selector is shown only when multiple local
 gateways are enabled, and defaults to the first instance. The saved connection
-method remains Automatic; explicit transport settings do not change. Use a ble-gateway release supporting targeted GATT discovery
-(`gattTargetedDiscovery`) for local-controller connections. Version 0.2.0 is the
-minimum for the original protocol features. Older versions lack the
-ATT MTU request, ATT error reporting and notifications without CCCD that the
-first handshake with an Easee charger relies on (see the limits below).
+method remains Automatic; explicit transport settings do not change. Version
+0.2.0 is the minimum for the original protocol features. Older versions lack
+the ATT MTU request, ATT error reporting and notifications without CCCD that
+the first handshake with an Easee charger relies on (see the limits below).
+For chargers affected by incorrect service assignments or an empty GATT
+inventory, use a gateway version containing the encryption-request retry fix
+in [ble-gateway PR #77](https://github.com/ioBroker/ioBroker.ble-gateway/pull/77).
 
 With the gateway selected, the adapter opens no Bluetooth controller itself and
 loads neither Noble nor `dbus-next`. It asks the gateway for advertisements
 with the Easee service UUID or the charger's serial number as its name (the
 manual search also asks for Easee's manufacturer ID 3118) and lets the gateway
-connect to the charger. When supported by the gateway, the adapter requests
-only the Easee GATT service and its four required characteristics, avoiding
-incorrect service assignments during full discovery. Older gateways ignore the
-optional discovery filters; their responses are still checked strictly and
-misassigned or missing characteristics cause the connection attempt to fail. The
-new targeted discovery option uses the gateway's local Bluetooth controller;
-remote-only radio connections are not supported by this option.
+connect to the charger. The adapter uses normal full GATT discovery without
+service or characteristic selectors in the connection request. It strictly
+checks that each of the four required characteristics occurs exactly once
+under the Easee service. A missing characteristic in that service or a
+duplicate within it causes the connection attempt to fail before the handshake.
+An earlier targeted-discovery workaround is no longer needed with the
+corrected gateway: a gateway maintainer reproduced the shifted ATT responses in
+Noble when a pending request was repeated on encryption changes, and fixed
+retries to occur only after a rejected request. The selector-free connection
+succeeded in a Raspberry Pi hardware retest with Gateway PR #77 commit
+`44ebff6` and Easee 4.2.1 PR #155 base `80867fa`, with only the connection
+selectors removed. Other hardware and firmware combinations were not tested
+in that retest.
 The Bluetooth status shows whether the gateway instance
 is running, not the state of its controller; see the gateway's own states for
 that. Connections wait for the gateway: it connects to one device at a time for

@@ -68,11 +68,13 @@ connection method on the **Advanced Bluetooth functions** tab and choose the
 gateway instance. **Automatic** prefers an enabled gateway on the same host
 and waits if it is temporarily offline; otherwise it uses the usual platform
 binding. With several local gateways, choose the preferred instance while keeping Automatic.
-The raw HCI gateway cannot itself perform persistent BlueZ bonding. For the first handshake message the adapter needs ble-gateway
-0.2.0 or newer (ATT MTU request, ATT errors, notifications without CCCD). Use
-a gateway release supporting targeted GATT discovery (`gattTargetedDiscovery`)
-for local-controller connections; this avoids incorrect service assignments on
-chargers affected by full GATT discovery. See
+Compatible gateways can request persistent BlueZ bonding before connecting to
+configured local chargers. For the first handshake message the adapter needs
+ble-gateway 0.2.0 or newer (ATT MTU request, ATT errors, notifications without
+CCCD). If full GATT discovery returns incorrect service assignments or no
+characteristics, use a gateway version containing the encryption-request
+retry fix in [ble-gateway PR #77](https://github.com/ioBroker/ioBroker.ble-gateway/pull/77).
+See
 [Bluetooth through ble-gateway](./docs/bluetooth.md#bluetooth-through-ble-gateway)
 for what this means for Easee chargers.
 
@@ -132,7 +134,7 @@ This adapter would not have been possible without the great work of @Newan (http
 -->
 ### **WORK IN PROGRESS**
 - (@GermanBluefox) Added "Via ble-gateway adapter" as a Bluetooth connection method: the adapter shares the Bluetooth controller through a ble-gateway instance and then loads neither Noble nor dbus-next. Automatic now prefers an enabled local gateway.
-- (Voodoo2man) Improved gateway connection stability, targeted service discovery, notification setup, handshake timing and reconnection after gateway restarts.
+- (Voodoo2man) Improved gateway connection stability, service discovery validation, notification setup, handshake timing and reconnection after gateway restarts.
 - (Voodoo2man) Added automatic and guided Bluetooth bonding with BlueZ D-Bus and compatible BLE gateways, plus clearer connection diagnostics.
 
 ### 4.2.1 (2026-12-12)

@@ -1201,13 +1201,6 @@ export class BleGatewayBluetoothScanner implements BleGatewayScannerInterfaces {
       discoverTimeoutMs: this.discoverTimeoutMs,
       connectTimeoutMs: this.connectTimeoutMs,
       mtu: REQUESTED_ATT_MTU,
-      // Avoid parallel discovery of unrelated services on gateways supporting
-      // targeted discovery. Older gateways ignore these fields; the strict
-      // service/characteristic checks below still apply to their responses.
-      serviceUuid: SERVICE_UUID,
-      characteristicUuids: CHANNELS.map((channel) =>
-        normalizeUuid(BLUETOOTH_CHARACTERISTICS[channel]),
-      ),
     });
     // The gateway cannot cancel a running connect. If the scanner closes
     // meanwhile, close the late connection as soon as it arrives.

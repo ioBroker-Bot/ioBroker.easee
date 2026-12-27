@@ -743,7 +743,7 @@ describe("ble-gateway Bluetooth transport", () => {
   });
 
   describe("connect", () => {
-    it("opens a GATT connection through the gateway", async () => {
+    it("opens a GATT connection through the gateway with full discovery", async () => {
       const harness = await createHarness();
       const candidate = await discoverCharger(harness);
       expect(candidate).to.deep.equal({
@@ -762,10 +762,6 @@ describe("ble-gateway Bluetooth transport", () => {
           connectTimeoutMs: 15000,
           // the HELLO in one write, as on the Raw HCI binding
           mtu: 333,
-          serviceUuid: SERVICE,
-          characteristicUuids: Object.values(BLUETOOTH_CHARACTERISTICS).map(
-            (uuid) => uuid.replace(/-/g, ""),
-          ),
         },
       ]);
       expect(link).not.to.have.property("pair");
