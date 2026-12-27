@@ -65,8 +65,10 @@ the controller through the
 [ble-gateway](https://github.com/ioBroker/ioBroker.ble-gateway) adapter instead
 of opening it itself: select **Via ble-gateway adapter** as the Bluetooth
 connection method on the **Advanced Bluetooth functions** tab and choose the
-gateway instance. **Automatic** never selects the gateway. The gateway has no
-pairing command. For the first handshake message the adapter needs ble-gateway
+gateway instance. **Automatic** prefers an enabled gateway on the same host
+and waits if it is temporarily offline; otherwise it uses the usual platform
+binding. With several local gateways, choose the preferred instance while keeping Automatic.
+The raw HCI gateway cannot itself perform persistent BlueZ bonding. For the first handshake message the adapter needs ble-gateway
 0.2.0 or newer (ATT MTU request, ATT errors, notifications without CCCD). Use
 a gateway release supporting targeted GATT discovery (`gattTargetedDiscovery`)
 for local-controller connections; this avoids incorrect service assignments on
@@ -129,8 +131,9 @@ This adapter would not have been possible without the great work of @Newan (http
   ### **WORK IN PROGRESS**
 -->
 ### **WORK IN PROGRESS**
-- (@GermanBluefox) Added "Via ble-gateway adapter" as a Bluetooth connection method: the adapter shares the Bluetooth controller through a ble-gateway instance and then loads neither Noble nor dbus-next. Automatic does not select it.
+- (@GermanBluefox) Added "Via ble-gateway adapter" as a Bluetooth connection method: the adapter shares the Bluetooth controller through a ble-gateway instance and then loads neither Noble nor dbus-next. Automatic now prefers an enabled local gateway.
 - (Voodoo2man) Improved gateway connection stability, targeted service discovery, notification setup, handshake timing and reconnection after gateway restarts.
+- (Voodoo2man) Added automatic and guided Bluetooth bonding with BlueZ D-Bus and compatible BLE gateways, plus clearer connection diagnostics.
 
 ### 4.2.1 (2026-12-12)
 - (Voodoo2man) Added a Cloud-only indicator for chargers that are offline or unreachable.

@@ -8,6 +8,9 @@
 export const COMMANDS: { command: string; write: boolean }[] = [
   { command: "help", write: false },
   { command: "bluetoothScan", write: true },
+  { command: "defaultAutoGatewayInstance", write: false },
+  { command: "bluetoothBondingStatus", write: false },
+  { command: "bluetoothBond", write: true },
   { command: "dm:instanceInfo", write: false },
   { command: "dm:loadDevices", write: false },
   { command: "dm:deviceInfo", write: false },
@@ -27,8 +30,11 @@ channels status, config and control. An agent reads and controls charging throug
 ack false); the messages only serve the settings.
 
 Commands (sendTo easee.0):
+- defaultAutoGatewayInstance {value}: supplies an initial gateway preference to Admin settings only.
 - bluetoothScan {}: starts the manual Bluetooth search of the settings: {result: "completed"} or {error:
   "unavailable", "notReady", "busy" or "failed"}; for the settings, not for agents.
+- bluetoothBondingStatus {}, bluetoothBond {confirm:true}: authenticated Admin settings controls only;
+  the saved charger must be verified by a fresh advertisement. Never invoke these as an agent.
 - dm:instanceInfo, dm:loadDevices, dm:deviceInfo, dm:deviceStatus, dm:deviceDetails, dm:instanceAction,
   dm:deviceAction, dm:deviceControl, dm:deviceControlState, dm:deviceLoadProgress, dm:actionProgress: the device
   manager of the admin, not for agents.

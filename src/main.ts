@@ -42,6 +42,7 @@ import type {
 import type { BluetoothCommand } from "./lib/bluetooth-protocol.ts";
 import {
   createNobleBluetoothScanner,
+  NobleBluetoothScanner,
   removeConfiguredBluezBond,
 } from "./lib/noble-bluetooth-transport.ts";
 import { BleGatewayClient } from "./lib/ble-gateway-client.ts";
@@ -51,6 +52,7 @@ import {
   isBleGatewayBinding,
   resolveBleGatewayInstance,
 } from "./lib/ble-gateway-bluetooth-transport.ts";
+import { getBluetoothErrorCategory } from "./lib/bluetooth-diagnostics.ts";
 import type { BluetoothDiagnosticLogger } from "./lib/bluetooth-diagnostics.ts";
 import { mapBluetoothPoll } from "./lib/bluetooth-mapping.ts";
 import {
@@ -83,6 +85,7 @@ const bluetoothOnlyInstanceStateIds = new Set([
   "info.bluetoothSearchReadinessDisplay",
   "info.bluetoothScanResults",
   "info.bluetoothScanResultsDisplay",
+  "info.bluetoothBondingStatus",
 ]);
 const bluetoothUnsupportedSessionStateSuffix =
   /^session\.(?:\d{1,4}\.total_year|\d{1,4}\.\d{1,2}\.(?:totalEnergyUsage|totalCost))$/;
@@ -816,9 +819,12 @@ class Easee extends Adapter {
   }
 
   private async removeBluetoothBond(serial: string): Promise<void> {
-    if (isBleGatewayBinding(this.config.bluetoothBinding)) {
-      // ble-gateway creates no operating-system bonds, and dbus-next must not
-      // be loaded while the gateway is the Bluetooth connection method.
+    if (
+      this.bleGatewayScanner ||
+      isBleGatewayBinding(this.config.bluetoothBinding)
+    ) {
+      // Bonds on a gateway-owned controller belong to that shared service.
+      // Do not remove them directly or load the local BlueZ transport.
       return;
     }
     const timers: BluetoothTimerApi = {
@@ -826,6 +832,12 @@ class Easee extends Adapter {
       clearTimeout: (timer) => this.clearTimeout(timer),
     };
     try {
+      // Automatic mode may already select an enabled local gateway even
+      // before its scanner has started. If transport ownership cannot be
+      // verified, preserve the bond rather than deleting it locally.
+      if (await this.selectBluetoothGateway()) {
+        return;
+      }
       await removeConfiguredBluezBond(
         serial,
         this.config.bluetoothBinding,
@@ -1276,6 +1288,22 @@ class Easee extends Adapter {
       native: {},
     });
     await this.setStateAsync("info.bluetoothAdapterState", "unknown", true);
+    await this.setObjectNotExistsAsync("info.bluetoothBondingStatus", {
+      type: "state",
+      common: {
+        name: "Bluetooth bonding status",
+        type: "string",
+        role: "text",
+        read: true,
+        write: false,
+      },
+      native: {},
+    });
+    await this.setStateAsync(
+      "info.bluetoothBondingStatus",
+      I18n.t("Bonding has not been checked."),
+      true,
+    );
     for (const [id, name] of [
       [
         "info.bluetoothAdapterStateDisplay",
@@ -1402,10 +1430,16 @@ class Easee extends Adapter {
           this.setTimeout(callback, timeoutMs),
         clearTimeout: (timer) => this.clearTimeout(timer),
       };
-      // "gateway" is only used when selected explicitly; "auto" keeps
-      // choosing a Noble binding.
-      const scanner = isBleGatewayBinding(this.config.bluetoothBinding)
-        ? await this.createBleGatewayScanner(diagnosticLogger, bluetoothTimers)
+      const gateway = await this.selectBluetoothGateway();
+      if (this.unloading) {
+        return;
+      }
+      const scanner = gateway
+        ? await this.createBleGatewayScanner(
+            diagnosticLogger,
+            bluetoothTimers,
+            gateway,
+          )
         : await createNobleBluetoothScanner(
             undefined,
             this.config.bluetoothBinding,
@@ -1455,6 +1489,42 @@ class Easee extends Adapter {
       const options: BluetoothClientOptions = {
         diagnosticLogger,
         onStatus: (event) => this.handleBluetoothStatus(event),
+        ...(scanner instanceof NobleBluetoothScanner &&
+        scanner.getBinding() === "dbus"
+          ? {
+              prepareBonding: async (
+                candidate: BluetoothCandidate,
+              ): Promise<boolean> => {
+                const status = await scanner.getBondingStatus(
+                  candidate,
+                  false,
+                  true,
+                );
+                if (status.paired || status.bonded) {
+                  return false;
+                }
+                // Pair only before this adapter connects and never compete with a running local Gateway.
+                if (await this.hasRunningLocalBluetoothGateway()) {
+                  throw Object.assign(
+                    new Error(
+                      "A local BLE gateway is running; stop it before direct BlueZ pairing",
+                    ),
+                    { code: "BONDING_BUSY" },
+                  );
+                }
+                const result = await scanner.getBondingStatus(
+                  candidate,
+                  true,
+                  true,
+                  this.config.temporarilyAllowPairable !== false,
+                );
+                if (!result.paired && !result.bonded) {
+                  throw new Error("BlueZ did not complete pairing");
+                }
+                return true;
+              },
+            }
+          : {}),
         // The gateway runs the connects of all its clients one after the other.
         ...(scanner instanceof BleGatewayBluetoothScanner
           ? {
@@ -1463,6 +1533,11 @@ class Easee extends Adapter {
               // Bound long writes separately from the 5-second notification wait.
               writeTimeoutMs: 20000,
               canConnect: () => scanner.isGatewayRunning(),
+              prepareBonding: (candidate: BluetoothCandidate) =>
+                scanner.prepareBonding(
+                  candidate,
+                  this.config.temporarilyAllowPairable !== false,
+                ),
             }
           : {}),
       };
@@ -1507,18 +1582,104 @@ class Easee extends Adapter {
     }
   }
 
+  /** Resolve the active transport without changing the saved binding or instance. */
+  async selectBluetoothGateway(): Promise<string | null> {
+    const binding = String(this.config.bluetoothBinding ?? "auto")
+      .trim()
+      .toLowerCase();
+    if (isBleGatewayBinding(binding)) {
+      return resolveBleGatewayInstance(this.config.gatewayInstance);
+    }
+    if (binding !== "auto" && binding !== "") {
+      return null;
+    }
+    const local = await this.enabledLocalBluetoothGateways();
+    // The enabled setting, not alive, determines ownership. A gateway starting
+    // later must not race with a direct Noble transport selected during startup.
+    return this.preferredBluetoothGateway(
+      local,
+      this.config.autoGatewayInstance,
+    );
+  }
+
+  private async enabledLocalBluetoothGateways(): Promise<string[]> {
+    const own = await this.getForeignObjectAsync(
+      `system.adapter.${this.namespace}`,
+    );
+    const host = own?.type === "instance" ? own.common.host : undefined;
+    if (!host) {
+      throw new Error(
+        "Could not identify the local host for automatic Bluetooth transport selection",
+      );
+    }
+    const view = await this.getObjectViewAsync("system", "instance", {
+      startkey: "system.adapter.ble-gateway.",
+      endkey: "system.adapter.ble-gateway.\u9999",
+    });
+    return view.rows
+      .filter(
+        (row) =>
+          /^system\.adapter\.ble-gateway\.\d+$/.test(row.id) &&
+          row.value.common.host === host &&
+          row.value.common.enabled,
+      )
+      .map((row) => row.id.slice("system.adapter.".length))
+      .sort((a, b) => Number(a.split(".")[1]) - Number(b.split(".")[1]));
+  }
+
+  private async hasRunningLocalBluetoothGateway(): Promise<boolean> {
+    const self = await this.getForeignObjectAsync(
+      `system.adapter.${this.namespace}`,
+    );
+    const host = self?.type === "instance" ? self.common.host : undefined;
+    if (!host) {
+      throw new Error("Could not identify the local Bluetooth host");
+    }
+    const gateways = await this.getObjectViewAsync("system", "instance", {
+      startkey: "system.adapter.ble-gateway.",
+      endkey: "system.adapter.ble-gateway.\u9999",
+    });
+    for (const row of gateways.rows) {
+      if (
+        row.value.common.host === host &&
+        (await this.getForeignStateAsync(`${row.id}.alive`))?.val === true
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private preferredBluetoothGateway(
+    local: string[],
+    preference: unknown,
+  ): string | null {
+    if (typeof preference === "string" && preference.trim()) {
+      try {
+        const preferred = resolveBleGatewayInstance(preference);
+        if (local.includes(preferred)) {
+          return preferred;
+        }
+      } catch {
+        // Invalid or removed preferences fall back to the first local instance.
+      }
+    }
+    return local[0] ?? null;
+  }
+
   /**
    * Creates the ble-gateway transport: the gateway instance owns the
    * Bluetooth controller, so this adapter loads neither Noble nor dbus-next.
    *
    * @param diagnosticLogger Receives sanitized BLE phase diagnostics.
    * @param timers Adapter-owned timer API.
+   * @param gateway The selected gateway instance.
    */
   private async createBleGatewayScanner(
     diagnosticLogger: BluetoothDiagnosticLogger,
     timers: BluetoothTimerApi,
+    gateway: string,
   ): Promise<BleGatewayBluetoothScanner> {
-    const gateway = resolveBleGatewayInstance(this.config.gatewayInstance);
     const client = new BleGatewayClient(this, gateway);
     const scanner = new BleGatewayBluetoothScanner(
       client,
@@ -1704,6 +1865,28 @@ class Easee extends Adapter {
     if (!message?.callback) {
       return;
     }
+    if (message.command === "defaultAutoGatewayInstance") {
+      // Admin's defaultSendTo initializes an empty or obsolete preference without
+      // changing the saved transport mode or mutating the adapter configuration.
+      if (!/^system\.adapter\.admin\.\d+$/.test(message.from)) {
+        return;
+      }
+      void this.enabledLocalBluetoothGateways()
+        .then((local) => {
+          const preference = message.message?.value;
+          const selected = this.preferredBluetoothGateway(local, preference);
+          this.sendTo(
+            message.from,
+            message.command,
+            local.length > 1 && selected !== preference ? selected : null,
+            message.callback,
+          );
+        })
+        .catch(() =>
+          this.sendTo(message.from, message.command, null, message.callback),
+        );
+      return;
+    }
     if (message.command === "help") {
       this.sendTo(
         message.from,
@@ -1711,6 +1894,38 @@ class Easee extends Adapter {
         { help: HELP, commands: COMMANDS },
         message.callback,
       );
+      return;
+    }
+    if (
+      message.command === "bluetoothBond" ||
+      message.command === "bluetoothBondingStatus"
+    ) {
+      const pair = message.command === "bluetoothBond";
+      if (
+        !/^system\.adapter\.admin\.\d+$/.test(message.from) ||
+        message.user !== "system.user.admin" ||
+        (pair && message.message?.confirm !== true)
+      ) {
+        this.sendTo(
+          message.from,
+          message.command,
+          { error: "unauthorized" },
+          message.callback,
+        );
+        return;
+      }
+      void this.runBluetoothBonding(pair)
+        .then((result) =>
+          this.sendTo(message.from, message.command, result, message.callback),
+        )
+        .catch(() =>
+          this.sendTo(
+            message.from,
+            message.command,
+            { error: "bondingFailed" },
+            message.callback,
+          ),
+        );
       return;
     }
     if (message.command === "bluetoothScan") {
@@ -1729,6 +1944,211 @@ class Easee extends Adapter {
             message.callback,
           );
         });
+    }
+  }
+
+  async runBluetoothBonding(
+    pair: boolean,
+  ): Promise<{ result?: string; error?: string }> {
+    const report = async (
+      result: string,
+      key: string,
+      failed = false,
+    ): Promise<{ result?: string; error?: string }> => {
+      if (!this.unloading) {
+        await this.setStateAsync(
+          "info.bluetoothBondingStatus",
+          I18n.t(key),
+          true,
+        );
+      }
+      return failed ? { error: result } : { result };
+    };
+    if (this.connectionMode !== "bluetooth" || this.unloading) {
+      return { error: "unavailable" };
+    }
+    const scanner = this.bluetoothScanner;
+    const configured = this.configuredBluetoothChargers;
+    if (configured.length !== 1) {
+      return report(
+        "singleCharger",
+        "Bonding requires exactly one saved charger.",
+        true,
+      );
+    }
+    const serial = configured[0].serialNumber;
+    if (!scanner?.getBondingStatus) {
+      return report(
+        "manualBonding",
+        "Persistent bonding is unavailable. Follow the Bluetooth guide.",
+        true,
+      );
+    }
+    if (this.bluetoothConnections.get(serial) === true) {
+      return report(
+        "connected",
+        "The charger is connected; pairing is not needed.",
+      );
+    }
+    const readiness = this.getBluetoothSearchReadiness();
+    if (readiness.busyReason || !readiness.canScan) {
+      return { error: "busy" };
+    }
+    // Use the same exclusive operation gate as manual scans. Never interrupt a
+    // connected charger, a queued write or another adapter's Bluetooth work.
+    this.bluetoothManualScanInFlight = true;
+    const generation = ++this.bluetoothManualScanGeneration;
+    if (this.bluetoothPollTimer) {
+      this.clearTimeout(this.bluetoothPollTimer);
+    }
+    this.bluetoothPollTimer = null;
+    if (this.bluetoothReconnectTimer) {
+      this.clearTimeout(this.bluetoothReconnectTimer);
+    }
+    this.bluetoothReconnectTimer = null;
+    const isCurrent = (): boolean =>
+      !this.unloading &&
+      this.connectionMode === "bluetooth" &&
+      generation === this.bluetoothManualScanGeneration;
+    try {
+      await this.updateBluetoothSearchReadiness();
+      await report("working", "Checking Bluetooth bonding. Please wait.");
+      if (!isCurrent()) {
+        return { error: "unavailable" };
+      }
+      // The saved serial must match a fresh advertisement with the Easee
+      // service or company identifier; never accept an arbitrary UI address.
+      const candidates = await scanner.discover(BLUETOOTH_SERVICE_UUID, 8000, {
+        requireFreshAdvertisement: true,
+        scanWithoutServiceFilter: true,
+      });
+      const matching = candidates.filter(
+        (candidate) =>
+          candidate.name === serial && candidate.connectable !== false,
+      );
+      if (!isCurrent()) {
+        return { error: "unavailable" };
+      }
+      if (matching.length !== 1) {
+        return report(
+          "notFound",
+          "No unique nearby Easee charger matched the saved serial number.",
+          true,
+        );
+      }
+      const status =
+        pair && scanner instanceof BleGatewayBluetoothScanner
+          ? await scanner.getBondingStatus(
+              matching[0],
+              true,
+              this.config.temporarilyAllowPairable !== false,
+            )
+          : await scanner.getBondingStatus(matching[0], false);
+      if (!isCurrent()) {
+        return { error: "unavailable" };
+      }
+      if (status.bonded) {
+        if (pair) {
+          this.bluetoothClient?.resetReconnectAttempts();
+        }
+        return report(
+          "bonded",
+          "Bluetooth bond exists. Existing bonding was preserved.",
+        );
+      }
+      if (status.paired) {
+        return report(
+          "pairedOnly",
+          "The charger is paired but the bond is not persistent. Follow the Bluetooth guide.",
+          true,
+        );
+      }
+      if (!pair) {
+        return report("notBonded", "No persistent Bluetooth bond is present.");
+      }
+      if (scanner instanceof BleGatewayBluetoothScanner) {
+        return report(
+          "bondingFailed",
+          "Bluetooth bonding failed. Follow the Bluetooth guide.",
+          true,
+        );
+      }
+      if (
+        scanner instanceof NobleBluetoothScanner &&
+        (await this.hasRunningLocalBluetoothGateway())
+      ) {
+        return { error: "busy" };
+      }
+      if (!isCurrent()) {
+        return { error: "unavailable" };
+      }
+      const result =
+        scanner instanceof NobleBluetoothScanner
+          ? await scanner.getBondingStatus(
+              matching[0],
+              true,
+              false,
+              this.config.temporarilyAllowPairable !== false,
+            )
+          : await scanner.getBondingStatus(matching[0], true);
+      if (!isCurrent()) {
+        return { error: "unavailable" };
+      }
+      if (result.bonded) {
+        this.bluetoothClient?.resetReconnectAttempts();
+        return report(
+          "bonded",
+          "Bluetooth bond exists. Existing bonding was preserved.",
+        );
+      }
+      return report(
+        "pairedOnly",
+        "The charger is paired but the bond is not persistent. Follow the Bluetooth guide.",
+        true,
+      );
+    } catch (error) {
+      if (!isCurrent()) {
+        return { error: "unavailable" };
+      }
+      const code =
+        error && typeof error === "object" && "code" in error
+          ? error.code
+          : undefined;
+      if (code === "BONDING_PAIRABLE_DISABLED") {
+        return report(
+          "pairableDisabled",
+          "Bluetooth pairing is disabled on this host. See the Bluetooth guide.",
+          true,
+        );
+      }
+      if (code === "BONDING_UNAVAILABLE") {
+        return report(
+          "manualBonding",
+          "Persistent bonding is unavailable. Follow the Bluetooth guide.",
+          true,
+        );
+      }
+      if (code === "BONDING_BUSY") {
+        return { error: "busy" };
+      }
+      this.log.warn(
+        `Bluetooth bonding failed: ${getBluetoothErrorCategory(errorMessage(error))}`,
+      );
+      return report(
+        "bondingFailed",
+        "Bluetooth bonding failed. Follow the Bluetooth guide.",
+        true,
+      );
+    } finally {
+      if (generation === this.bluetoothManualScanGeneration) {
+        this.bluetoothManualScanInFlight = false;
+        if (isCurrent()) {
+          this.bluetoothReconnectDelay = 10000;
+          this.scheduleBluetoothPoll(0);
+          this.scheduleBluetoothReconnect();
+          await this.updateBluetoothSearchReadiness();
+        }
+      }
     }
   }
 
@@ -2119,8 +2539,21 @@ class Easee extends Adapter {
   }
 
   handleBluetoothStatus(event: BluetoothStatusEvent): void {
+    const code =
+      event.error && "code" in event.error ? String(event.error.code) : "";
+    const category = event.error
+      ? getBluetoothErrorCategory(`${code} ${event.error.message}`)
+      : "";
+    const hint =
+      category === "att_authentication"
+        ? " Bluetooth authentication was rejected. Check persistent bonding in Settings and see the Bluetooth guide."
+        : category === "hci_connection_failed" ||
+            category === "hci_unknown_connection_identifier" ||
+            /le-connection-abort-by-local/.test(event.error?.message ?? "")
+          ? " BLE link setup failed before authentication; check range and possible 2.4 GHz wireless coexistence."
+          : "";
     const detail = event.error
-      ? this.sanitizeBluetoothDiagnostic(event.error.message)
+      ? this.sanitizeBluetoothDiagnostic(event.error.message) + hint
       : undefined;
     const statusMessage = `Bluetooth connection state: ${event.status}`;
     const connected = event.status === "connected";

@@ -26,6 +26,7 @@ import {
 } from "./bluetooth-transport.ts";
 import type {
   BluetoothAdapterState,
+  BluetoothBondingStatus,
   BluetoothAdapterStatusProvider,
   BluetoothCandidate,
   BluetoothDiscoveryOptions,
@@ -139,6 +140,8 @@ const BLUEZ_ADAPTER_INTERFACE = "org.bluez.Adapter1";
 const BLUEZ_DEVICE_INTERFACE = "org.bluez.Device1";
 const BLUEZ_OBJECT_MANAGER_INTERFACE = "org.freedesktop.DBus.ObjectManager";
 const BLUEZ_PAIR_TIMEOUT_MS = 30_000;
+// A finite controller-side timeout also closes the pairing window if the process dies.
+const BLUEZ_TEMPORARY_PAIRABLE_SECONDS = 45;
 const BLUEZ_BOND_REMOVAL_TIMEOUT_MS = 30_000;
 const CHARACTERISTIC_DISCOVERY_RETRY_QUIET_WINDOW_MS = 250;
 const EASEE_MANUFACTURER_ID = 3118;
@@ -375,6 +378,389 @@ export async function pairBluezDevice(
       // BlueZ may already have closed the system-bus connection.
     }
   }
+}
+
+/** BlueZ pairing using an application-scoped agent, never the default agent. */
+export async function inspectOrBondBluezCharger(
+  address: string,
+  serial: string,
+  pair: boolean,
+  timers: BluetoothTimerApi,
+  busFactory: () => MessageBus = systemBus,
+  scannerClosed?: AbortSignal,
+  options: {
+    readonly connectedLink?: boolean;
+    readonly allowLegacyStatus?: boolean;
+    readonly disconnectAfterPair?: boolean;
+    readonly allowTemporaryPairable?: boolean;
+  } = {},
+): Promise<BluetoothBondingStatus> {
+  if (scannerClosed?.aborted) {
+    throw new Error("BLE bonding cancelled");
+  }
+  const bus = busFactory();
+  bus.on("error", () => undefined);
+  let finished = false;
+  const stopped = (): boolean => scannerClosed?.aborted === true || finished;
+  let cancelPairing: (() => Promise<unknown>) | undefined;
+  let unregister: (() => Promise<unknown>) | undefined;
+  let restorePairable: (() => Promise<void>) | undefined;
+  const assertActive = (): void => {
+    if (stopped()) {
+      throw new Error("BLE bonding cancelled");
+    }
+  };
+  const operation = (async (): Promise<BluetoothBondingStatus> => {
+    assertActive();
+    const root = await bus.getProxyObject(BLUEZ_SERVICE, "/");
+    const manager = root.getInterface(BLUEZ_OBJECT_MANAGER_INTERFACE);
+    const objects = (await manager.GetManagedObjects()) as Record<
+      string,
+      Record<string, Record<string, unknown>>
+    >;
+    const matches = Object.entries(objects).filter(([, interfaces]) => {
+      const props = interfaces[BLUEZ_DEVICE_INTERFACE];
+      return (
+        unwrapDbusValue(props?.Name) === serial &&
+        String(unwrapDbusValue(props?.Address)).toUpperCase() ===
+          address.toUpperCase()
+      );
+    });
+    if (matches.length !== 1) {
+      throw new Error("No unique verified BlueZ charger");
+    }
+    const [devicePath, interfaces] = matches[0];
+    const path =
+      /^\/org\/bluez\/(hci\d+)\/dev_([0-9A-F]{2}(?:_[0-9A-F]{2}){5})$/i.exec(
+        devicePath,
+      );
+    if (
+      !path ||
+      path[2].replace(/_/g, ":").toUpperCase() !== address.toUpperCase()
+    ) {
+      throw new Error("Invalid BlueZ charger path");
+    }
+    const readStatus = (
+      properties: Record<string, unknown>,
+    ): BluetoothBondingStatus => {
+      const paired = unwrapDbusValue(properties.Paired);
+      const bonded = unwrapDbusValue(properties.Bonded);
+      // Older BlueZ releases expose Paired but not Bonded. Preserve the existing
+      // direct-link pairing behavior without claiming a persistent bond.
+      if (
+        (options.connectedLink || options.allowLegacyStatus) &&
+        typeof paired === "boolean" &&
+        bonded === undefined
+      ) {
+        return { paired, bonded: false };
+      }
+      if (typeof paired !== "boolean" || typeof bonded !== "boolean") {
+        throw Object.assign(
+          new Error("BlueZ cannot report persistent bonding status"),
+          { code: "BONDING_UNAVAILABLE" },
+        );
+      }
+      return { paired, bonded };
+    };
+    const status = readStatus(interfaces[BLUEZ_DEVICE_INTERFACE]);
+    if (!pair || status.bonded || status.paired) {
+      return status;
+    }
+    const adapterPath = `/org/bluez/${path[1]}`;
+    const adapterProps = objects[adapterPath]?.[BLUEZ_ADAPTER_INTERFACE];
+    const initiallyPairable = unwrapDbusValue(adapterProps?.Pairable);
+    if (
+      initiallyPairable !== true &&
+      (initiallyPairable !== false || !options.allowTemporaryPairable)
+    ) {
+      throw Object.assign(new Error("BlueZ pairable mode is disabled"), {
+        code: "BONDING_PAIRABLE_DISABLED",
+      });
+    }
+    if (
+      !options.connectedLink &&
+      unwrapDbusValue(interfaces[BLUEZ_DEVICE_INTERFACE].Connected) === true
+    ) {
+      throw Object.assign(
+        new Error("Charger already has an active BlueZ connection"),
+        { code: "BONDING_BUSY" },
+      );
+    }
+    const device = (
+      await bus.getProxyObject(BLUEZ_SERVICE, devicePath)
+    ).getInterface(BLUEZ_DEVICE_INTERFACE);
+    const managerAgent = (
+      await bus.getProxyObject(BLUEZ_SERVICE, "/org/bluez")
+    ).getInterface("org.bluez.AgentManager1");
+    assertActive();
+    const dbus = requireFromAdapter("dbus-next") as typeof DbusNext;
+    const agentPath = `/org/iobroker/easee/agent_${process.pid}`;
+    // NoInputNoOutput is the charger's advertised capability. An explicit human
+    // confirmation in Admin authorizes only this verified charger, not other devices.
+    class Agent extends dbus.interface.Interface {
+      constructor() {
+        super("org.bluez.Agent1");
+      }
+      Release(): void {
+        /* Registration is also released when the bus disconnects. */
+      }
+      Cancel(): void {
+        /* BlueZ reports Pair() cancellation to the caller. */
+      }
+      private verify(target: string): void {
+        if (stopped() || target !== devicePath) {
+          throw new dbus.DBusError(
+            "org.bluez.Error.Rejected",
+            "Unexpected device",
+          );
+        }
+      }
+      RequestAuthorization(target: string): void {
+        this.verify(target);
+      }
+      RequestConfirmation(target: string, _passkey: number): void {
+        this.verify(target);
+      }
+      AuthorizeService(): void {
+        throw new dbus.DBusError(
+          "org.bluez.Error.Rejected",
+          "Service authorization is not requested",
+        );
+      }
+      RequestPinCode(): string {
+        throw new dbus.DBusError(
+          "org.bluez.Error.Rejected",
+          "PIN pairing is not supported",
+        );
+      }
+      RequestPasskey(): number {
+        throw new dbus.DBusError(
+          "org.bluez.Error.Rejected",
+          "Passkey pairing is not supported",
+        );
+      }
+    }
+    Agent.configureMembers({
+      methods: {
+        Release: {},
+        Cancel: {},
+        RequestAuthorization: { inSignature: "o" },
+        RequestConfirmation: { inSignature: "ou" },
+        AuthorizeService: { inSignature: "os" },
+        RequestPinCode: { inSignature: "o", outSignature: "s" },
+        RequestPasskey: { inSignature: "o", outSignature: "u" },
+      },
+    });
+    const agent = new Agent();
+    bus.export(agentPath, agent);
+    await managerAgent.RegisterAgent(agentPath, "NoInputNoOutput");
+    unregister = () => managerAgent.UnregisterAgent(agentPath);
+    assertActive();
+    if (initiallyPairable === false && options.allowTemporaryPairable) {
+      // Do not change global settings until the exact charger and scoped agent
+      // are verified. No shell, sudo, default agent or Discoverable change.
+      const props = (
+        await bus.getProxyObject(BLUEZ_SERVICE, adapterPath)
+      ).getInterface("org.freedesktop.DBus.Properties");
+      const get = async (name: string): Promise<unknown> =>
+        unwrapDbusValue(await props.Get(BLUEZ_ADAPTER_INTERFACE, name));
+      const previousPairable = await get("Pairable");
+      if (previousPairable === false) {
+        const previousTimeout = await get("PairableTimeout");
+        if (
+          typeof previousTimeout !== "number" ||
+          !Number.isInteger(previousTimeout) ||
+          previousTimeout < 0 ||
+          previousTimeout > 0xffffffff
+        ) {
+          throw Object.assign(
+            new Error(
+              "BlueZ cannot provide a bounded temporary pairing window",
+            ),
+            { code: "BONDING_PAIRABLE_DISABLED" },
+          );
+        }
+        const setTimeoutProperty = (seconds: number): Promise<unknown> =>
+          props.Set(
+            BLUEZ_ADAPTER_INTERFACE,
+            "PairableTimeout",
+            new dbus.Variant("u", seconds),
+          );
+        const setPairable = (value: boolean): Promise<unknown> =>
+          props.Set(
+            BLUEZ_ADAPTER_INTERFACE,
+            "Pairable",
+            new dbus.Variant("b", value),
+          );
+        let enableAttempted = false;
+        restorePairable = async (): Promise<void> => {
+          const currentTimeout = await get("PairableTimeout");
+          // Do not overwrite another application's controller changes.
+          if (currentTimeout !== BLUEZ_TEMPORARY_PAIRABLE_SECONDS) {
+            if (
+              !enableAttempted &&
+              currentTimeout === previousTimeout &&
+              (await get("Pairable")) === false
+            ) {
+              return;
+            }
+            throw new Error(
+              "BlueZ pairing settings changed externally; not overwritten",
+            );
+          }
+          if (enableAttempted && (await get("Pairable")) === true) {
+            await setPairable(false);
+          }
+          // Never restore a possibly unlimited timeout while the controller is pairable.
+          if ((await get("Pairable")) !== false) {
+            throw new Error(
+              "BlueZ temporary pairing window could not be closed; bounded timeout remains active",
+            );
+          }
+          if (previousTimeout !== BLUEZ_TEMPORARY_PAIRABLE_SECONDS) {
+            await setTimeoutProperty(previousTimeout);
+          }
+          if ((await get("PairableTimeout")) !== previousTimeout) {
+            throw new Error(
+              "BlueZ did not restore the previous pairing timeout",
+            );
+          }
+        };
+        assertActive();
+        if (previousTimeout !== BLUEZ_TEMPORARY_PAIRABLE_SECONDS) {
+          await setTimeoutProperty(BLUEZ_TEMPORARY_PAIRABLE_SECONDS);
+        }
+        assertActive();
+        if (
+          (await get("PairableTimeout")) !== BLUEZ_TEMPORARY_PAIRABLE_SECONDS ||
+          (await get("Pairable")) !== false
+        ) {
+          throw new Error(
+            "BlueZ temporary pairing window could not be established safely",
+          );
+        }
+        assertActive();
+        enableAttempted = true;
+        await setPairable(true);
+        assertActive();
+        if ((await get("Pairable")) !== true) {
+          throw new Error("BlueZ refused the temporary pairing window");
+        }
+      } else if (previousPairable !== true) {
+        throw new Error("BlueZ pairing mode could not be verified");
+      }
+    }
+    assertActive();
+    cancelPairing = () => device.CancelPairing();
+    await device.Pair();
+    cancelPairing = undefined;
+    assertActive();
+    const refreshed = (await manager.GetManagedObjects()) as Record<
+      string,
+      Record<string, Record<string, unknown>>
+    >;
+    const properties = refreshed[devicePath]?.[BLUEZ_DEVICE_INTERFACE] ?? {};
+    const result = readStatus(properties);
+    // Pair itself creates a temporary ACL connection. Only release the link
+    // created by this request, not an already bonded/connected charger.
+    if (
+      options.disconnectAfterPair &&
+      !options.connectedLink &&
+      (result.paired || result.bonded) &&
+      unwrapDbusValue(properties.Connected) === true
+    ) {
+      assertActive();
+      try {
+        await device.Disconnect();
+      } catch (error) {
+        const latest = (await manager.GetManagedObjects()) as Record<
+          string,
+          Record<string, Record<string, unknown>>
+        >;
+        if (
+          unwrapDbusValue(
+            latest[devicePath]?.[BLUEZ_DEVICE_INTERFACE]?.Connected,
+          ) !== false
+        ) {
+          throw error;
+        }
+      }
+      assertActive();
+      const disconnected = (await manager.GetManagedObjects()) as Record<
+        string,
+        Record<string, Record<string, unknown>>
+      >;
+      if (
+        unwrapDbusValue(
+          disconnected[devicePath]?.[BLUEZ_DEVICE_INTERFACE]?.Connected,
+        ) !== false
+      ) {
+        throw new Error("BlueZ pairing connection is still open");
+      }
+      return readStatus(
+        disconnected[devicePath]?.[BLUEZ_DEVICE_INTERFACE] ?? {},
+      );
+    }
+    return result;
+  })();
+  let outcome: BluetoothBondingStatus | undefined;
+  let operationError: unknown;
+  let restoreError: unknown;
+  try {
+    outcome = await withTimeout(
+      operation,
+      BLUEZ_PAIR_TIMEOUT_MS,
+      "BlueZ bonding timed out",
+      timers,
+      scannerClosed,
+      "BLE scanner is closed",
+    );
+  } catch (error) {
+    operationError = error;
+  } finally {
+    finished = true;
+    // Cancellation targets only the request initiated by this method. Closing
+    // the bus always releases its agent, including after a registration race.
+    if (cancelPairing) {
+      await withBluetoothTeardownTimeout(
+        cancelPairing(),
+        "BlueZ cancel pairing",
+      ).catch(() => undefined);
+    }
+    if (restorePairable) {
+      try {
+        await withBluetoothTeardownTimeout(
+          restorePairable(),
+          "BlueZ restore temporary pairing settings",
+        );
+      } catch (error) {
+        restoreError = error;
+      }
+    }
+    if (unregister) {
+      await withBluetoothTeardownTimeout(
+        unregister(),
+        "BlueZ unregister agent",
+      ).catch(() => undefined);
+    }
+    try {
+      bus.disconnect();
+    } catch {
+      /* Already closed. */
+    }
+  }
+  if (restoreError) {
+    throw new Error(
+      "Could not restore BlueZ temporary pairing settings; check the host's pairing mode",
+      { cause: restoreError },
+    );
+  }
+  if (!outcome) {
+    throw operationError instanceof Error
+      ? operationError
+      : new Error("BlueZ pairing failed", { cause: operationError });
+  }
+  return outcome;
 }
 
 /** Removes only a paired BlueZ device whose remote name exactly matches its configured serial. */
@@ -1351,6 +1737,45 @@ export class NobleBluetoothScanner implements NobleBluetoothScannerInterfaces {
     return this.binding;
   }
 
+  async getBondingStatus(
+    candidate: BluetoothCandidate,
+    pair: boolean,
+    allowLegacyStatus = false,
+    allowTemporaryPairable = false,
+  ): Promise<BluetoothBondingStatus> {
+    const peripheral = this.peripherals.get(candidate.id);
+    if (this.binding !== "dbus") {
+      throw Object.assign(
+        new Error("Persistent bonding needs the BlueZ D-Bus binding"),
+        { code: "BONDING_UNAVAILABLE" },
+      );
+    }
+    if (
+      this.closed ||
+      !peripheral ||
+      !candidate.name ||
+      candidate.name !== peripheral.advertisement?.localName ||
+      (!hasService(peripheral, BLUETOOTH_SERVICE_UUID) &&
+        !hasEaseeManufacturerId(peripheral)) ||
+      !/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(peripheral.address)
+    ) {
+      throw new Error("No verified charger advertisement");
+    }
+    return inspectOrBondBluezCharger(
+      peripheral.address,
+      candidate.name,
+      pair,
+      this.timers,
+      this.bluezBusFactory,
+      this.closeController.signal,
+      {
+        allowLegacyStatus,
+        disconnectAfterPair: pair,
+        allowTemporaryPairable,
+      },
+    );
+  }
+
   /** Returns Noble's current local adapter state without starting a scan. */
   getAdapterState(): BluetoothAdapterState {
     return this.noble.state;
@@ -1442,7 +1867,13 @@ export class NobleBluetoothScanner implements NobleBluetoothScannerInterfaces {
       }
       this.peripherals.clear();
       const discovered = new Map<string, BluetoothCandidate>();
+      // BlueZ's Noble binding emits cached devices before its scanStart event.
+      // Explicit bonding must wait for new scan events after that refresh.
+      let acceptingFreshAdvertisements = !options?.requireFreshAdvertisement;
       onDiscover = (peripheral: Peripheral): void => {
+        if (!acceptingFreshAdvertisements) {
+          return;
+        }
         const advertisement = peripheral.advertisement;
         const serviceUuids = Array.isArray(advertisement?.serviceUuids)
           ? advertisement.serviceUuids
@@ -1496,6 +1927,7 @@ export class NobleBluetoothScanner implements NobleBluetoothScannerInterfaces {
           ? []
           : [normalizeUuid(serviceUuid)],
         options?.scanWithoutServiceFilter === true ||
+          options?.requireFreshAdvertisement === true ||
           options?.fallbackLocalName !== undefined,
       );
       try {
@@ -1507,6 +1939,7 @@ export class NobleBluetoothScanner implements NobleBluetoothScannerInterfaces {
           discoveryCancellation.signal,
           "BLE discovery cancelled",
         );
+        acceptingFreshAdvertisements = true;
         logBluetoothDiagnostic(
           this.diagnosticLogger,
           "transport.scan_start",
@@ -1845,13 +2278,29 @@ export class NobleBluetoothScanner implements NobleBluetoothScannerInterfaces {
                 "started",
               );
               try {
-                await pairBluezDevice(
+                // This link has resolved the required Easee GATT service and
+                // the client permits pairing only for the unique saved serial.
+                if (
+                  !candidate.name ||
+                  candidate.name !== peripheral.advertisement?.localName ||
+                  !isPeripheralConnected(peripheral)
+                ) {
+                  throw new Error(
+                    "No verified connected charger for automatic pairing",
+                  );
+                }
+                const status = await inspectOrBondBluezCharger(
                   peripheral.address,
+                  candidate.name,
+                  true,
                   this.timers,
-                  BLUEZ_PAIR_TIMEOUT_MS,
                   this.bluezBusFactory,
                   this.closeController.signal,
+                  { connectedLink: true },
                 );
+                if (!status.paired && !status.bonded) {
+                  throw new Error("BlueZ did not complete pairing");
+                }
                 logBluetoothDiagnostic(
                   this.diagnosticLogger,
                   "transport.pairing",

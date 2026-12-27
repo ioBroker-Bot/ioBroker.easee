@@ -24,6 +24,8 @@ export interface BluetoothAdvertisementReport {
 export interface BluetoothDiscoveryOptions {
   /** Scans without a controller-side service UUID filter. */
   readonly scanWithoutServiceFilter?: boolean;
+  /** Exclude cached gateway advertisements from explicit bonding discovery. */
+  readonly requireFreshAdvertisement?: boolean;
   /** Accepts an exact advertised local-name match as a candidate fallback. */
   readonly fallbackLocalName?: string;
   /** Receives advertisement names, service UUIDs and connectability, but no addresses. */
@@ -65,7 +67,17 @@ export interface BluetoothTimerApi {
 
 export const BLUETOOTH_TEARDOWN_TIMEOUT_MS = 5000;
 
+export interface BluetoothBondingStatus {
+  readonly paired: boolean;
+  readonly bonded: boolean;
+}
+
 export interface BluetoothScanner {
+  /** Explicitly invoked only for a freshly discovered configured charger. */
+  getBondingStatus?(
+    candidate: BluetoothCandidate,
+    pair: boolean,
+  ): Promise<BluetoothBondingStatus>;
   discover(
     serviceUuid: string,
     timeoutMs: number,

@@ -508,7 +508,8 @@ describe("Bluetooth client boundary", () => {
     const devices = [
       { serial: "EMX12345", pin: "1234", name: "Garage charger" },
     ];
-    const maxDiscoveryTimeout = MAX_NODE_TIMEOUT_MS - 1000;
+    const maxDiscoveryTimeout =
+      MAX_NODE_TIMEOUT_MS - BLUETOOTH_TEARDOWN_TIMEOUT_MS - 1000;
 
     expect(
       () =>
@@ -534,6 +535,31 @@ describe("Bluetooth client boundary", () => {
           setupTimeoutMs: MAX_NODE_TIMEOUT_MS + 1,
         }),
     ).to.throw(RangeError);
+  });
+
+  it("accepts discovered chargers even when BlueZ scan teardown takes several seconds", async () => {
+    const clock = sinon.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date"],
+    });
+    const scanner = new FakeScanner();
+    sinon.stub(scanner, "discover").callsFake(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 11450));
+      return scanner.discoveryResults;
+    });
+    const instance = new BluetoothClient(
+      [{ serial: "EMX12345", pin: "1234", name: "Garage charger" }],
+      scanner,
+      { discoveryTimeoutMs: 8000 },
+    );
+    try {
+      const startup = instance.start();
+      await clock.tickAsync(11451);
+      await startup;
+      expect(scanner.connects).to.deep.equal(["temporary-device-address"]);
+    } finally {
+      clock.restore();
+      await instance.stop();
+    }
   });
 
   it("closes an active discovery scan immediately when stopping", async () => {
@@ -964,6 +990,74 @@ describe("Bluetooth client boundary", () => {
     await instance.stop();
   });
 
+  it("prepares a bond before connecting, without making a second pairing request", async () => {
+    const scanner = new FakeScanner();
+    const prepareBonding = sinon.stub().callsFake((): Promise<boolean> => {
+      expect(scanner.connects).to.deep.equal([]);
+      return Promise.resolve(true);
+    });
+    const instance = new BluetoothClient(
+      [{ serial: "EMX12345", pin: "1234", name: "Garage charger" }],
+      scanner,
+      { prepareBonding },
+    );
+    await instance.start();
+    expect(prepareBonding.calledOnce).to.equal(true);
+    expect(scanner.discoveryCalls).to.equal(2);
+    expect(scanner.connects).to.deep.equal(["temporary-device-address"]);
+    expect(scanner.link.pairCalls).to.equal(0);
+    expect(
+      scanner.link.writes.filter((write) => write.channel === "hello"),
+    ).to.have.length(2);
+    await instance.stop();
+  });
+  it("does not connect a different device found in the post-bond scan", async () => {
+    const scanner = new FakeScanner();
+    const prepareBonding = sinon.stub().callsFake((): Promise<boolean> => {
+      scanner.discoveryResults = [
+        { id: "different-address", name: "EMX12345" },
+      ];
+      return Promise.resolve(true);
+    });
+    const instance = new BluetoothClient(
+      [{ serial: "EMX12345", pin: "1234", name: "Garage charger" }],
+      scanner,
+      { prepareBonding },
+    );
+    await instance.start();
+    expect(scanner.discoveryCalls).to.equal(2);
+    expect(scanner.connects).to.deep.equal([]);
+    await instance.stop();
+  });
+  it("does not rescan or pair again when the existing bond is valid", async () => {
+    const scanner = new FakeScanner();
+    const prepareBonding = sinon.stub().resolves(false);
+    const instance = new BluetoothClient(
+      [{ serial: "EMX12345", pin: "1234", name: "Garage charger" }],
+      scanner,
+      { prepareBonding },
+    );
+    await instance.start();
+    expect(scanner.discoveryCalls).to.equal(1);
+    expect(scanner.link.pairCalls).to.equal(0);
+    expect(scanner.connects).to.deep.equal(["temporary-device-address"]);
+    await instance.stop();
+  });
+  it("does not open a GATT link if preconnection bonding fails", async () => {
+    const scanner = new FakeScanner();
+    const prepareBonding = sinon.stub().rejects(new Error("pairing refused"));
+    const instance = new BluetoothClient(
+      [{ serial: "EMX12345", pin: "1234", name: "Garage charger" }],
+      scanner,
+      { prepareBonding },
+    );
+    await instance.start();
+    expect(prepareBonding.calledOnce).to.equal(true);
+    expect(scanner.connects).to.deep.equal([]);
+    expect(scanner.link.pairCalls).to.equal(0);
+    await instance.stop();
+  });
+
   it("pairs a restored configured charger before its first hello write", async () => {
     const scanner = new FakeScanner();
     scanner.link.authenticationWriteFailures.push(
@@ -1000,6 +1094,18 @@ describe("Bluetooth client boundary", () => {
     expect(
       scanner.link.writes.filter((write) => write.channel === "hello"),
     ).to.have.length(1);
+    await instance.stop();
+  });
+
+  it("does not automatically pair ambiguous devices advertising the saved serial", async () => {
+    const scanner = new FakeScanner();
+    scanner.discoveryResults = [
+      { id: "one", name: "EMX12345" },
+      { id: "two", name: "EMX12345" },
+    ];
+    const instance = client(scanner);
+    await instance.start();
+    expect(scanner.link.pairCalls).to.equal(0);
     await instance.stop();
   });
 
@@ -1042,7 +1148,7 @@ describe("Bluetooth client boundary", () => {
       new Error("org.bluez.Error.NotAuthorized: Insufficient Authentication"),
     );
     const pairingError = new Error(
-      "BlueZ pairing failed for EMX12345; PIN 1234; address 58:BF:25:22:05:3A",
+      "BlueZ pairing failed for EMX12345; PIN 1234; address 02:11:22:33:44:55",
     );
     Object.assign(pairingError, {
       code: "org.bluez.Error.AuthenticationCanceled",
@@ -1070,7 +1176,7 @@ describe("Bluetooth client boundary", () => {
       statuses.find((event) => event.status === "connecting" && event.error)
         ?.error?.message,
     ).to.equal(
-      "BlueZ pairing failed for EMX12345; PIN 1234; address 58:BF:25:22:05:3A",
+      "BlueZ pairing failed for EMX12345; PIN 1234; address 02:11:22:33:44:55",
     );
     const output = diagnostics.join("\n");
     expect(output).to.include("stage=security.pairing state=failed");
@@ -1080,7 +1186,7 @@ describe("Bluetooth client boundary", () => {
     expect(output).to.include("errorStatus=5");
     expect(output).not.to.include("EMX12345");
     expect(output).not.to.include("1234");
-    expect(output).not.to.include("58:BF:25:22:05:3A");
+    expect(output).not.to.include("02:11:22:33:44:55");
     await instance.stop();
   });
 

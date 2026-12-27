@@ -36,6 +36,12 @@ describe("Bluetooth diagnostics privacy", () => {
     expect(
       getBluetoothErrorCategory("Unknown Connection Identifier (0x2)"),
     ).to.equal("hci_unknown_connection_identifier");
+    expect(
+      getBluetoothErrorCategory("ATT_INSUFFICIENT_AUTHENTICATION"),
+    ).to.equal("att_authentication");
+    expect(
+      getBluetoothErrorCategory("ATT insufficient encryption (0x0f)"),
+    ).to.equal("att_authentication");
     expect(getBluetoothErrorCategory("Disconnected 62")).to.equal(
       "hci_connection_failed",
     );

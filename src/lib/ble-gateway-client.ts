@@ -739,7 +739,8 @@ export class BleGatewayClient {
                         if (res instanceof Error) {
                             reject(res);
                         } else if (isObject(res) && res.error) {
-                            reject(new Error(typeof res.error === 'string' ? res.error : 'BLE gateway returned an error'));
+                            reject(Object.assign(new Error(typeof res.error === 'string' ? res.error : 'BLE gateway returned an error'),
+                                typeof res.code === 'string' ? { code: res.code } : {}));
                         } else {
                             accepted = true;
                             resolve(res as T);

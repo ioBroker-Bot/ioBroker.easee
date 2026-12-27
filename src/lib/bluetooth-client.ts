@@ -27,6 +27,7 @@ import type {
   BluetoothTimerApi,
 } from "./bluetooth-transport.ts";
 import {
+  BLUETOOTH_TEARDOWN_TIMEOUT_MS,
   raceWithAbortSignal,
   raceWithTimeoutAndAbort,
   withBluetoothTeardownTimeout,
@@ -73,6 +74,8 @@ export interface BluetoothClientOptions extends BluetoothClientCallbacks {
   /** Skip new attempts while the transport owner is known to be unavailable. */
   readonly canConnect?: () => boolean;
   readonly maxCandidatesPerDevice?: number;
+  /** Bond a uniquely identified saved charger before GATT; true if a new bond was created. */
+  readonly prepareBonding?: (candidate: BluetoothCandidate) => Promise<boolean>;
   /** Receives identifier-free BLE phase logs through the adapter debug logger. */
   readonly diagnosticLogger?: BluetoothDiagnosticLogger;
 }
@@ -120,6 +123,7 @@ interface DeviceConnection {
   readonly config: BluetoothDeviceConfig;
   readonly candidateId: string;
   readonly pairingAllowed: boolean;
+  readonly bondPrepared: boolean;
   readonly link: BluetoothLink;
   readonly connectedAt: number;
   readonly cancellation: AbortSignal;
@@ -132,6 +136,9 @@ interface DeviceConnection {
 }
 
 const MAX_CONNECTION_ATTEMPTS = 3;
+// Discovery returns only after scan teardown, which can take several seconds
+// on BlueZ. Keep this bound separate from the actual advertisement window.
+const DISCOVERY_CLEANUP_GRACE_MS = BLUETOOTH_TEARDOWN_TIMEOUT_MS + 1000;
 
 const CHANNELS: readonly BluetoothChannel[] = [
   "hello",
@@ -172,6 +179,7 @@ export class BluetoothClient {
   private readonly writeTimeoutMs?: number;
   private readonly canConnect?: () => boolean;
   private readonly maxCandidatesPerDevice: number;
+  private readonly prepareBonding?: BluetoothClientOptions["prepareBonding"];
   private readonly callbacks: BluetoothClientCallbacks;
   private readonly timers: BluetoothTimerApi;
   private readonly diagnosticLogger?: BluetoothDiagnosticLogger;
@@ -208,7 +216,7 @@ export class BluetoothClient {
     this.discoveryTimeoutMs = validateTimeoutMs(
       options.discoveryTimeoutMs ?? 8000,
       "BLE discovery timeout",
-      MAX_NODE_TIMEOUT_MS - 1000,
+      MAX_NODE_TIMEOUT_MS - DISCOVERY_CLEANUP_GRACE_MS,
     );
     this.requestTimeoutMs = validateTimeoutMs(
       options.requestTimeoutMs ?? 5000,
@@ -226,6 +234,7 @@ export class BluetoothClient {
         : validateTimeoutMs(options.writeTimeoutMs, "BLE write timeout");
     this.canConnect = options.canConnect;
     this.maxCandidatesPerDevice = options.maxCandidatesPerDevice ?? 8;
+    this.prepareBonding = options.prepareBonding;
     this.diagnosticLogger = options.diagnosticLogger;
     this.callbacks = {
       onStatus: options.onStatus,
@@ -450,8 +459,14 @@ export class BluetoothClient {
       candidates = await this.withTimeout(
         this.scanner.discover(BLUETOOTH_SERVICE_UUID, this.discoveryTimeoutMs, {
           fallbackLocalName: config.serial,
+          ...(this.prepareBonding
+            ? {
+                requireFreshAdvertisement: true,
+                scanWithoutServiceFilter: true,
+              }
+            : {}),
         }),
-        this.discoveryTimeoutMs + 1000,
+        this.discoveryTimeoutMs + DISCOVERY_CLEANUP_GRACE_MS,
         "Timed out scanning for BLE chargers",
         cancellation,
       );
@@ -507,6 +522,11 @@ export class BluetoothClient {
       return;
     }
 
+    // Never automatically pair two devices advertising the same configured serial.
+    const matchingSerialCount = unclaimedCandidates.filter(
+      (candidate) =>
+        candidate.name === config.serial && candidate.connectable !== false,
+    ).length;
     let connected = false;
     let failureError: Error | undefined;
     for (const candidate of potentialCandidates) {
@@ -516,10 +536,81 @@ export class BluetoothClient {
       this.emitStatus(config, "connecting", undefined, attemptMetadata);
       let connection: DeviceConnection | undefined;
       try {
+        const pairingAllowed =
+          matchingSerialCount === 1 && candidate.name === config.serial;
+        let bondPrepared = false;
+        let connectCandidate = candidate;
+        if (pairingAllowed && this.prepareBonding) {
+          const bondingStarted = bluetoothDiagnosticNow();
+          logBluetoothDiagnostic(
+            this.diagnosticLogger,
+            "security.pairing",
+            "started",
+            { fields: { phase: "before_connect" } },
+          );
+          let newlyBonded: boolean;
+          try {
+            newlyBonded = await withCancellation(
+              this.prepareBonding(candidate),
+              cancellation,
+            );
+            bondPrepared = true;
+            logBluetoothDiagnostic(
+              this.diagnosticLogger,
+              "security.pairing",
+              "completed",
+              {
+                durationMs: bluetoothDiagnosticNow() - bondingStarted,
+                fields: { phase: "before_connect" },
+              },
+            );
+          } catch (error) {
+            logBluetoothDiagnostic(
+              this.diagnosticLogger,
+              "security.pairing",
+              "failed",
+              {
+                durationMs: bluetoothDiagnosticNow() - bondingStarted,
+                error,
+                fields: { phase: "before_connect" },
+              },
+            );
+            throw error;
+          }
+          if (newlyBonded) {
+            // Refresh Noble after BlueZ created and released its own temporary link.
+            const refreshed = await this.withTimeout(
+              this.scanner.discover(
+                BLUETOOTH_SERVICE_UUID,
+                this.discoveryTimeoutMs,
+                {
+                  fallbackLocalName: config.serial,
+                  requireFreshAdvertisement: true,
+                  scanWithoutServiceFilter: true,
+                },
+              ),
+              this.discoveryTimeoutMs + DISCOVERY_CLEANUP_GRACE_MS,
+              "Timed out rediscovering BLE charger after bonding",
+              cancellation,
+            );
+            const matching = refreshed.filter(
+              (item) =>
+                item.name === config.serial && item.connectable !== false,
+            );
+            if (matching.length !== 1 || matching[0].id !== candidate.id) {
+              throw new Error(
+                "Could not rediscover the newly bonded charger unambiguously",
+              );
+            }
+            connectCandidate = matching[0];
+          }
+        }
         connection = await this.authenticateCandidate(
           config,
-          candidate,
+          connectCandidate,
           cancellation,
+          pairingAllowed,
+          bondPrepared,
         );
         if (this.stopping || !connection.connected) {
           await this.closeConnection(connection, cancellation);
@@ -564,6 +655,8 @@ export class BluetoothClient {
     config: BluetoothDeviceConfig,
     candidate: BluetoothCandidate,
     cancellation: AbortSignal,
+    pairingAllowed: boolean,
+    bondPrepared: boolean,
   ): Promise<DeviceConnection> {
     const openingStartedAt = bluetoothDiagnosticNow();
     logBluetoothDiagnostic(
@@ -617,14 +710,15 @@ export class BluetoothClient {
     const connection: DeviceConnection = {
       config,
       candidateId: candidate.id,
-      pairingAllowed: candidate.name === config.serial,
+      pairingAllowed,
+      bondPrepared,
       link,
       connectedAt: bluetoothDiagnosticNow(),
       cancellation,
       key: Buffer.alloc(0),
       connected: true,
       closed: false,
-      pairAttempted: false,
+      pairAttempted: bondPrepared,
       operationTail: Promise.resolve(),
     };
     this.connecting.add(connection);
@@ -829,10 +923,11 @@ export class BluetoothClient {
     const pair = connection.link.pair;
     const pairedBeforeHello =
       channel === "hello" &&
-      !connection.pairAttempted &&
-      connection.pairingAllowed &&
-      pair !== undefined;
-    if (pairedBeforeHello && pair) {
+      (connection.bondPrepared ||
+        (!connection.pairAttempted &&
+          connection.pairingAllowed &&
+          pair !== undefined));
+    if (pairedBeforeHello && pair && !connection.bondPrepared) {
       await this.pairConnection(connection, pair);
     }
 

@@ -176,6 +176,7 @@
     "connectionMode": "cloud",
     "bluetoothBinding": "auto",
     "gatewayInstance": "ble-gateway.0",
+    "temporarilyAllowPairable": true,
     "username": "+49",
     "client_secret": "",
     "credentialId": "",

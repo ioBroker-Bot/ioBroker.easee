@@ -212,6 +212,8 @@ function pushPacket(
     serviceUuids?: string[];
     manufacturerData?: string;
     connectable?: boolean;
+    radio?: string;
+    ts?: number;
   },
 ): void {
   client.handleMessage({
@@ -222,6 +224,7 @@ function pushPacket(
       addressType: "public",
       rssi: -60,
       ts: Date.now(),
+      radio: "local",
       connectable: true,
       ...packet,
     },
@@ -564,6 +567,177 @@ describe("ble-gateway Bluetooth transport", () => {
       await expectRejected(
         harness.scanner.discover(BLUETOOTH_SERVICE_UUID, 100),
         "closed",
+      );
+    });
+  });
+
+  describe("persistent gateway bonding", () => {
+    it("does not request pairing from older or read-only gateways", async () => {
+      const harness = await createHarness();
+      const candidate = await discoverCharger(harness);
+      for (const features of [[], ["gattBondingStatus"]]) {
+        harness.gateway.handlers.set("getStatus", () => ({ features }));
+        expect(await harness.scanner.prepareBonding(candidate, true)).to.equal(
+          false,
+        );
+      }
+      expect(harness.gateway.commands("gattBond")).to.deep.equal([]);
+      answerGattConnect(harness.gateway);
+      const link = await harness.scanner.connect(candidate);
+      await link.disconnect();
+    });
+
+    it("requests an exact confirmed target and permits bounded temporary pairing only when selected", async () => {
+      const harness = await createHarness();
+      const candidate = await discoverCharger(harness);
+      harness.gateway.handlers.set("getStatus", () => ({
+        features: ["gattBonding"],
+      }));
+      harness.gateway.handlers.set("gattBond", () => ({
+        ok: true,
+        paired: true,
+        bonded: true,
+        newlyBonded: true,
+      }));
+      expect(await harness.scanner.prepareBonding(candidate, true)).to.equal(
+        true,
+      );
+      expect(harness.gateway.commands("gattBond")).to.deep.equal([
+        {
+          address: candidate.id,
+          name: candidate.name,
+          confirm: true,
+          allowTemporaryPairable: true,
+        },
+      ]);
+      expect(
+        harness.gateway.sent.find((item) => item.command === "gattBond")
+          ?.timeout,
+      ).to.be.greaterThan(120000);
+      expect(harness.gateway.commands("gattBondingStatus")).to.deep.equal([]);
+      harness.gateway.handlers.set("gattBond", () => ({
+        ok: true,
+        paired: true,
+        bonded: true,
+        newlyBonded: false,
+      }));
+      expect(await harness.scanner.prepareBonding(candidate, false)).to.equal(
+        false,
+      );
+      expect(
+        harness.gateway.commands("gattBond")[1].allowTemporaryPairable,
+      ).to.equal(false);
+    });
+
+    it("never pairs name-only or remotely received advertisements", async () => {
+      const harness = await createHarness();
+      harness.gateway.handlers.set("getStatus", () => ({
+        features: ["gattBonding"],
+      }));
+      const discovery = harness.scanner.discover(BLUETOOTH_SERVICE_UUID, 80, {
+        fallbackLocalName: "EH123456",
+        scanWithoutServiceFilter: true,
+        requireFreshAdvertisement: true,
+      });
+      await waitFor(
+        () => harness.gateway.commands("subscribe").length === 3,
+        "three subscriptions",
+      );
+      const [service, name] = harness.gateway.commands("subscribe");
+      pushPacket(harness, name.subscriptionId, {
+        address: "AA:BB:CC:DD:EE:01",
+        localName: "EH123456",
+      });
+      pushPacket(harness, service.subscriptionId, {
+        address: "AA:BB:CC:DD:EE:02",
+        localName: "EH123456",
+        serviceUuids: [SERVICE],
+        radio: "remote-1",
+      });
+      const candidates = await discovery;
+      expect(candidates).to.have.length(2);
+      for (const candidate of candidates) {
+        expect(await harness.scanner.prepareBonding(candidate, true)).to.equal(
+          false,
+        );
+      }
+      expect(harness.gateway.commands("gattBond")).to.deep.equal([]);
+    });
+
+    it("accepts a fresh local company-ID advertisement without service UUID", async () => {
+      const harness = await createHarness();
+      harness.gateway.handlers.set("getStatus", () => ({
+        features: ["gattBonding"],
+      }));
+      harness.gateway.handlers.set("gattBond", () => ({
+        ok: true,
+        paired: true,
+        bonded: true,
+        newlyBonded: true,
+      }));
+      const discovery = harness.scanner.discover(BLUETOOTH_SERVICE_UUID, 80, {
+        fallbackLocalName: "EH123456",
+        scanWithoutServiceFilter: true,
+        requireFreshAdvertisement: true,
+      });
+      await waitFor(
+        () => harness.gateway.commands("subscribe").length === 3,
+        "three subscriptions",
+      );
+      const [, , manufacturer] = harness.gateway.commands("subscribe");
+      pushPacket(harness, manufacturer.subscriptionId, {
+        address: "AA:BB:CC:DD:EE:03",
+        localName: "EH123456",
+        manufacturerData: EASEE_MANUFACTURER_DATA,
+      });
+      const [candidate] = await discovery;
+      expect(await harness.scanner.prepareBonding(candidate, true)).to.equal(
+        true,
+      );
+    });
+
+    it("retains GATT if the advertised gateway pairing service is unavailable on this host", async () => {
+      const harness = await createHarness();
+      const candidate = await discoverCharger(harness);
+      harness.gateway.handlers.set("getStatus", () => ({
+        features: ["gattBonding"],
+      }));
+      harness.gateway.handlers.set("gattBond", () => ({
+        error: "BlueZ unavailable",
+        code: "BONDING_UNAVAILABLE",
+      }));
+      expect(await harness.scanner.prepareBonding(candidate, true)).to.equal(
+        false,
+      );
+      answerGattConnect(harness.gateway);
+      const link = await harness.scanner.connect(candidate);
+      await link.disconnect();
+    });
+
+    it("preserves gateway error codes and never claims incomplete pairing", async () => {
+      const harness = await createHarness();
+      const candidate = await discoverCharger(harness);
+      harness.gateway.handlers.set("getStatus", () => ({
+        features: ["gattBonding"],
+      }));
+      harness.gateway.handlers.set("gattBond", () => ({
+        error: "Local controller busy",
+        code: "BONDING_BUSY",
+      }));
+      const error = await expectRejected(
+        harness.scanner.prepareBonding(candidate, true),
+        "busy",
+      );
+      expect(error).to.have.property("code", "BONDING_BUSY");
+      harness.gateway.handlers.set("gattBond", () => ({
+        ok: true,
+        paired: true,
+        bonded: false,
+        newlyBonded: false,
+      }));
+      await expectRejected(
+        harness.scanner.prepareBonding(candidate, true),
+        "did not complete",
       );
     });
   });

@@ -14,7 +14,8 @@
 // - Pairing. Easee chargers refuse writes to the vendor characteristics on an
 //   unencrypted link (ATT error 0x05). The EC-JPAKE handshake with the PIN does
 //   not need an operating-system bond, but it needs an encrypted link. The
-//   gateway has no pairing command, so this link has no `pair()`. It drives the
+//   raw HCI link has no `pair()`. Compatible gateways prepare a persistent
+//   system bond separately, before the GATT connection. Otherwise Noble drives the
 //   controller with Noble's Raw HCI stack, which reacts to ATT 0x05/0x08/0x0F by
 //   running LE legacy "Just Works" pairing itself and repeating the request;
 //   the key is not stored, so every connection pairs again. That is the same
@@ -22,10 +23,11 @@
 //   function either). A charger that only accepts LE Secure Connections or
 //   MITM pairing, or that refuses to re-pair a device it has bonded before,
 //   cannot be used this way: Noble ignores the failed pairing and the gateway
-//   answers the notification setup or the write with a timeout. Noble also
+//   may answer notification setup or writes with a timeout on older versions;
+//   newer gateways propagate an explicit ATT failure where available. Noble also
 //   ignores an SMP Security Request from the charger. The protocol itself needs
-//   no stored bond; to serve chargers that insist on one, ble-gateway would
-//   need a pairing command (with Secure Connections and stored keys).
+//   no stored bond; a gateway advertising gattBonding can prepare a persistent
+//   system bond before opening the raw-HCI GATT link.
 // - MTU. The first HELLO write is 330 bytes, so it fits one ATT write only with
 //   an ATT MTU of at least 333. The adapter's own Raw HCI binding requests 333
 //   (noble-hci-mtu-workaround.ts), and so does this transport
@@ -67,6 +69,7 @@ import {
 } from "./bluetooth-transport.ts";
 import type {
   BluetoothAdapterState,
+  BluetoothBondingStatus,
   BluetoothAdapterStatusProvider,
   BluetoothCandidate,
   BluetoothDiscoveryOptions,
@@ -126,11 +129,13 @@ interface DiscoveredDevice {
   readonly address: string;
   readonly name?: string;
   readonly connectable?: boolean;
+  readonly pairingName?: string;
+  readonly pairingSeenAt?: number;
 }
 
 /**
- * Whether the `bluetoothBinding` setting selects ble-gateway. Only the explicit
- * value does; "auto" never resolves to the gateway.
+ * Whether the `bluetoothBinding` setting explicitly selects ble-gateway.
+ * Automatic resolution is performed by the adapter using the local host.
  *
  * @param configuredBinding The adapter's `bluetoothBinding` setting.
  */
@@ -272,7 +277,7 @@ export function resolveBleGatewayCharacteristics(
 }
 
 class BleGatewayBluetoothLink implements BluetoothLink {
-  // No `pair()`: ble-gateway offers no pairing command (see the file header).
+  // No `pair()` on an active link: compatible gateways pair before connecting.
   private readonly listeners = new Map<
     BluetoothChannel,
     (data: Buffer) => void
@@ -721,7 +726,11 @@ export class BleGatewayBluetoothScanner implements BleGatewayScannerInterfaces {
       this.devices.clear();
       const discovered = new Map<string, BluetoothCandidate>();
       const onPacket = (packet: BleGatewayPacket): void => {
-        if (cancellation.signal.aborted) {
+        if (
+          cancellation.signal.aborted ||
+          (options?.requireFreshAdvertisement &&
+            (packet.ts < deadline - timeoutMs || packet.ts > Date.now() + 1000))
+        ) {
           return;
         }
         const name = packet.localName;
@@ -752,10 +761,29 @@ export class BleGatewayBluetoothScanner implements BleGatewayScannerInterfaces {
         if (!address) {
           return;
         }
+        // A name alone is not proof of an Easee device; bonding requires the
+        // same fresh local advertisement to carry the service or company ID.
+        const previous = this.devices.get(address);
+        const verified =
+          packet.radio === "local" &&
+          name &&
+          connectable !== false &&
+          (matchesService || matchesManufacturer) &&
+          Number.isFinite(packet.ts) &&
+          packet.ts >= deadline - timeoutMs &&
+          packet.ts <= Date.now() + 1000;
         this.devices.set(address, {
           address,
           ...(name ? { name } : {}),
           ...(connectable === undefined ? {} : { connectable }),
+          ...(verified
+            ? { pairingName: name, pairingSeenAt: packet.ts }
+            : previous?.pairingName
+              ? {
+                  pairingName: previous.pairingName,
+                  pairingSeenAt: previous.pairingSeenAt,
+                }
+              : {}),
         });
         discovered.set(address, {
           id: address,
@@ -855,6 +883,161 @@ export class BleGatewayBluetoothScanner implements BleGatewayScannerInterfaces {
       }
       this.discoveryInFlight = false;
     }
+  }
+
+  private async bondingFeatures(): Promise<readonly unknown[]> {
+    await Promise.all([...this.pendingUnsubscribes]);
+    this.assertOpen();
+    const capabilities = await this.client.request<{ features?: unknown }>(
+      "getStatus",
+      {},
+      5000,
+    );
+    return Array.isArray(capabilities?.features) ? capabilities.features : [];
+  }
+
+  /** A gateway without the optional pairing API retains its old GATT path. */
+  async prepareBonding(
+    candidate: BluetoothCandidate,
+    allowTemporaryPairable: boolean,
+  ): Promise<boolean> {
+    this.assertOpen();
+    // Remote receivers and name-only advertisements are never pairing targets.
+    if (!this.verifiedPairingDevice(candidate)) {
+      return false;
+    }
+    let features: readonly unknown[];
+    try {
+      features = await this.bondingFeatures();
+    } catch (error) {
+      this.assertOpen();
+      this.diagnosticLogger?.debug(
+        `BLE gateway pairing capability unavailable; retaining GATT connection path: ${error instanceof Error ? error.name : "Error"}`,
+      );
+      return false;
+    }
+    if (!features.includes("gattBonding")) {
+      return false;
+    }
+    let result: BluetoothBondingStatus & { newlyBonded?: boolean };
+    try {
+      result = await this.requestBonding(
+        candidate,
+        true,
+        allowTemporaryPairable,
+      );
+    } catch (error) {
+      // A gateway may have the API but no usable BlueZ system service on this
+      // host. Keep legacy GATT available, unlike a failed or busy pairing.
+      if (
+        error &&
+        typeof error === "object" &&
+        "code" in error &&
+        error.code === "BONDING_UNAVAILABLE"
+      ) {
+        this.diagnosticLogger?.debug(
+          "Persistent gateway bonding unavailable; retaining GATT connection path",
+        );
+        return false;
+      }
+      throw error;
+    }
+    if (!result.paired || !result.bonded) {
+      throw new Error("BLE gateway did not complete persistent pairing");
+    }
+    return result.newlyBonded === true;
+  }
+
+  private verifiedPairingDevice(
+    candidate: BluetoothCandidate,
+  ): DiscoveredDevice | undefined {
+    const device = this.devices.get(candidate.id);
+    if (
+      !device ||
+      !candidate.name ||
+      candidate.name !== device.name ||
+      candidate.name !== device.pairingName ||
+      device.connectable === false ||
+      device.pairingSeenAt === undefined ||
+      Date.now() - device.pairingSeenAt > 30000 ||
+      !/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(device.address)
+    ) {
+      return undefined;
+    }
+    return device;
+  }
+
+  async getBondingStatus(
+    candidate: BluetoothCandidate,
+    pair: boolean,
+    allowTemporaryPairable = false,
+  ): Promise<BluetoothBondingStatus> {
+    this.assertOpen();
+    const features = await this.bondingFeatures();
+    if (
+      !features.includes("gattBonding") &&
+      (pair || !features.includes("gattBondingStatus"))
+    ) {
+      throw Object.assign(
+        new Error("Gateway does not support persistent bonding"),
+        {
+          code: "BONDING_UNAVAILABLE",
+        },
+      );
+    }
+    const result = await this.requestBonding(
+      candidate,
+      pair,
+      allowTemporaryPairable,
+    );
+    return { paired: result.paired, bonded: result.bonded };
+  }
+
+  private async requestBonding(
+    candidate: BluetoothCandidate,
+    pair: boolean,
+    allowTemporaryPairable: boolean,
+  ): Promise<BluetoothBondingStatus & { newlyBonded?: boolean }> {
+    this.assertOpen();
+    const device = this.verifiedPairingDevice(candidate);
+    if (!device) {
+      throw Object.assign(
+        new Error("No verified local charger advertisement"),
+        {
+          code: "BONDING_UNAVAILABLE",
+        },
+      );
+    }
+    const result = await this.client.request<{
+      ok?: boolean;
+      paired?: unknown;
+      bonded?: unknown;
+      newlyBonded?: unknown;
+    }>(
+      pair ? "gattBond" : "gattBondingStatus",
+      {
+        address: device.address,
+        ...(pair
+          ? { confirm: true, name: device.pairingName, allowTemporaryPairable }
+          : {}),
+      },
+      pair ? 120000 : 10000,
+    );
+    if (
+      result?.ok !== true ||
+      typeof result.paired !== "boolean" ||
+      typeof result.bonded !== "boolean" ||
+      (pair && typeof result.newlyBonded !== "boolean")
+    ) {
+      throw new Error("Invalid BLE gateway bonding response");
+    }
+    return {
+      paired: result.paired,
+      bonded: result.bonded,
+      ...(typeof result.newlyBonded === "boolean"
+        ? { newlyBonded: result.newlyBonded }
+        : {}),
+    };
   }
 
   connect(candidate: BluetoothCandidate): Promise<BluetoothLink> {
