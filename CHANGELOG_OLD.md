@@ -1,4 +1,8 @@
 # Older changes
+## 4.1.0 (2026-11-19)
+- (@Voodoo2man) Added online/offline indicators for chargers in the Admin object browser.
+- (@Voodoo2man) Improved cleanup of Bluetooth connections that complete while the adapter shuts down.
+
 ## 4.0.1 (2026-11-15)
 - (@Voodoo2man) Fixed repository-checker findings and improved automatic Bluetooth binding selection, timer cleanup, and bounded shutdown handling (up to 10 seconds).
 - (@Voodoo2man) Limited the displayed charging power to two decimal places in the Device Manager card.

@@ -131,7 +131,7 @@ This adapter would not have been possible without the great work of @Newan (http
   Placeholder for the next version (at the beginning of the line):
   ### **WORK IN PROGRESS**
 -->
-### **WORK IN PROGRESS**
+### 4.3.0 (2026-12-29)
 - (@GermanBluefox) Added "Via ble-gateway adapter" as a Bluetooth connection method: the adapter shares the Bluetooth controller through a ble-gateway instance and then loads neither Noble nor dbus-next. Automatic now prefers an enabled local gateway.
 - (@Voodoo2man) Improved Bluetooth connection stability and automatic reconnection.
 - (@Voodoo2man) Added automatic and guided Bluetooth bonding and administrator-group access. Requires js-controller 7.2.5 or newer.
@@ -151,10 +151,6 @@ This adapter would not have been possible without the great work of @Newan (http
 
 ### 4.1.1 (2026-11-22)
 - (@GermanBluefox) Added the message "help": a description of all messages for AI agents (e.g. pi-agent), and common.supportedMessages.help
-
-### 4.1.0 (2026-11-19)
-- (@Voodoo2man) Added online/offline indicators for chargers in the Admin object browser.
-- (@Voodoo2man) Improved cleanup of Bluetooth connections that complete while the adapter shuts down.
 
 [Older changelogs can be found there](CHANGELOG_OLD.md)
 
