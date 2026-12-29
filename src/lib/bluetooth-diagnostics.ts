@@ -77,6 +77,12 @@ const SAFE_NODE_ERROR_CODES = new Set([
   "ETIMEDOUT",
 ]);
 
+const SAFE_GATEWAY_ERROR_CODES = new Set([
+  "ATT_INSUFFICIENT_AUTHENTICATION",
+  "ATT_INSUFFICIENT_ENCRYPTION",
+  "ATT_INSUFFICIENT_AUTHORIZATION",
+]);
+
 const SAFE_BLUEZ_ERROR_CODES = new Set([
   "AlreadyExists",
   "AuthenticationCanceled",
@@ -113,7 +119,7 @@ export function getBluetoothErrorCategory(errorText: string): string {
     return "timeout";
   }
   if (
-    /insufficient[\s_-]*auth|authentication|not[\s_.-]*authorized|not[\s_.-]*paired/i.test(
+    /insufficient[\s_-]*(?:auth|encryption)|authentication|not[\s_.-]*authorized|not[\s_.-]*paired|(?:att|gatt)(?: error)?[^\n]{0,32}0x(?:05|08|0f)\b/i.test(
       errorText,
     )
   ) {
@@ -166,7 +172,9 @@ function safeErrorCode(value: unknown): string | undefined {
   if (bluezCode && SAFE_BLUEZ_ERROR_CODES.has(bluezCode[1])) {
     return value;
   }
-  return SAFE_NODE_ERROR_CODES.has(value) ? value : undefined;
+  return SAFE_NODE_ERROR_CODES.has(value) || SAFE_GATEWAY_ERROR_CODES.has(value)
+    ? value
+    : undefined;
 }
 
 function errorMetadata(error: unknown): {

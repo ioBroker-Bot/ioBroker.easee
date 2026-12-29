@@ -87,6 +87,7 @@ function createAdapterHarness(): ReturnType<typeof createAdapter> {
   adapter.apiRetryState = new Map();
   adapter.pendingSiteConfigRetries = new Map();
   adapter.unloading = false;
+  adapter.bluetoothReconnectGeneration = 0;
   adapter.dynamicCircuitCurrent = {
     p1: 0,
     p2: 0,
@@ -161,6 +162,10 @@ function createBluetoothStartupHarness(): ReturnType<typeof createAdapter> {
   const adapter = createAdapterHarness();
   adapter.connectionMode = "bluetooth";
   adapter.config = { bluetoothBinding: "auto" };
+  adapter.getForeignObjectAsync = sinon
+    .stub()
+    .resolves({ type: "instance", common: { host: "host-local" } });
+  adapter.getObjectViewAsync = sinon.stub().resolves({ rows: [] });
   adapter.configuredBluetoothChargers = [
     { serialNumber: "EMX12345", pin: "1234", name: "Garage charger" },
   ];
@@ -559,6 +564,379 @@ describe("Bluetooth reconnect backoff", () => {
     expect(adapter.bluetoothReconnectTimer).to.equal(null);
     adapter.scheduleBluetoothReconnect();
     expect(adapter.bluetoothReconnectTimer).to.equal(null);
+  });
+});
+
+describe("Bluetooth through ble-gateway", () => {
+  const aliveId = "system.adapter.ble-gateway.1.alive";
+
+  afterEach(() => {
+    nobleScannerFactoryOverride = undefined;
+    sinon.restore();
+  });
+
+  function createGatewayStartupHarness(
+    alive: boolean,
+  ): ReturnType<typeof createAdapter> {
+    const adapter = createBluetoothStartupHarness();
+    adapter.config = {
+      bluetoothBinding: "gateway",
+      gatewayInstance: "ble-gateway.1",
+    };
+    adapter.getConfiguredBluetoothChargers.returns([]);
+    adapter.bleGatewayClient = null;
+    adapter.bleGatewayScanner = null;
+    adapter.subscribeForeignStatesAsync = sinon.stub().resolves();
+    adapter.unsubscribeForeignStatesAsync = sinon.stub().resolves();
+    adapter.getForeignStateAsync = sinon
+      .stub()
+      .callsFake((id: string) =>
+        Promise.resolve(id === aliveId ? { val: alive } : null),
+      );
+    adapter.sendTo = sinon
+      .stub()
+      .callsFake(
+        (
+          _instance: string,
+          _command: string,
+          _message: unknown,
+          callback?: (result: unknown) => void,
+        ) => callback?.({}),
+      );
+    nobleScannerFactoryOverride = () =>
+      Promise.reject(new Error("Noble must not be used"));
+    return adapter;
+  }
+
+  it("automatically selects the preferred enabled local gateway even while offline, without rewriting config", async () => {
+    const adapter = createGatewayStartupHarness(false);
+    adapter.config.bluetoothBinding = "auto";
+    adapter.config.autoGatewayInstance = "ble-gateway.1";
+    adapter.getObjectViewAsync.resolves({
+      rows: [
+        {
+          id: "system.adapter.ble-gateway.0",
+          value: { common: { host: "remote", enabled: true } },
+        },
+        {
+          id: "system.adapter.ble-gateway.1",
+          value: { common: { host: "host-local", enabled: true } },
+        },
+      ],
+    });
+    await adapter.startBluetooth();
+    expect(adapter.bluetoothScanner).to.equal(adapter.bleGatewayScanner);
+    expect(adapter.config.bluetoothBinding).to.equal("auto");
+    expect(adapter.bleGatewayScanner.isGatewayRunning()).to.equal(false);
+  });
+
+  it("defaults to the lowest enabled local gateway number and honors a valid preference", async () => {
+    const adapter = createBluetoothStartupHarness();
+    adapter.config.gatewayInstance = "ble-gateway.0"; // legacy explicit-mode default
+    adapter.getObjectViewAsync.resolves({
+      rows: [10, 2, 1].map((n) => ({
+        id: `system.adapter.ble-gateway.${n}`,
+        value: { common: { host: "host-local", enabled: true } },
+      })),
+    });
+    expect(await adapter.selectBluetoothGateway()).to.equal("ble-gateway.1");
+    adapter.config.autoGatewayInstance = "ble-gateway.10";
+    expect(await adapter.selectBluetoothGateway()).to.equal("ble-gateway.10");
+    adapter.config.autoGatewayInstance = "ble-gateway.99";
+    expect(await adapter.selectBluetoothGateway()).to.equal("ble-gateway.1");
+    expect(adapter.config.bluetoothBinding).to.equal("auto");
+  });
+
+  it("returns the first local gateway for Admin preselection without changing saved config", async () => {
+    const adapter = createBluetoothStartupHarness();
+    adapter.getObjectViewAsync.resolves({
+      rows: [10, 2].map((n) => ({
+        id: `system.adapter.ble-gateway.${n}`,
+        value: { common: { host: "host-local", enabled: true } },
+      })),
+    });
+    const request = (value: string): Promise<unknown> =>
+      new Promise<unknown>((resolve) => {
+        adapter.sendTo = sinon
+          .stub()
+          .callsFake((_to, _command, response) => resolve(response));
+        adapter.onMessage({
+          from: "system.adapter.admin.0",
+          command: "defaultAutoGatewayInstance",
+          message: { value },
+          callback: {},
+        });
+      });
+    expect(await request("")).to.equal("ble-gateway.2");
+    expect(await request("ble-gateway.10")).to.equal(null);
+    expect(await request("ble-gateway.99")).to.equal("ble-gateway.2");
+    expect(adapter.config.autoGatewayInstance).to.equal(undefined);
+    expect(adapter.config.bluetoothBinding).to.equal("auto");
+  });
+
+  it("uses a unique enabled local gateway or the existing automatic binding, never another host", async () => {
+    const adapter = createBluetoothStartupHarness();
+    adapter.getObjectViewAsync.resolves({
+      rows: [
+        {
+          id: "system.adapter.ble-gateway.0",
+          value: { common: { host: "remote", enabled: true } },
+        },
+        {
+          id: "system.adapter.ble-gateway.2",
+          value: { common: { host: "host-local", enabled: false } },
+        },
+      ],
+    });
+    expect(await adapter.selectBluetoothGateway()).to.equal(null);
+    adapter.getObjectViewAsync.resolves({
+      rows: [
+        {
+          id: "system.adapter.ble-gateway.2",
+          value: { common: { host: "host-local", enabled: true } },
+        },
+      ],
+    });
+    expect(await adapter.selectBluetoothGateway()).to.equal("ble-gateway.2");
+    adapter.config.bluetoothBinding = "dbus";
+    expect(await adapter.selectBluetoothGateway()).to.equal(null);
+    adapter.config.bluetoothBinding = "hci";
+    expect(await adapter.selectBluetoothGateway()).to.equal(null);
+    adapter.config.bluetoothBinding = "gateway";
+    adapter.config.gatewayInstance = "ble-gateway.8";
+    expect(await adapter.selectBluetoothGateway()).to.equal("ble-gateway.8");
+  });
+
+  it("uses the configured instance and wires its messages, alive state and unload", async () => {
+    const adapter = createGatewayStartupHarness(true);
+
+    await adapter.startBluetooth();
+
+    expect(adapter.log.error.called).to.equal(false);
+    expect(adapter.bluetoothScanner).to.equal(adapter.bleGatewayScanner);
+    expect(adapter.bluetoothScanner.getGatewayInstance()).to.equal(
+      "ble-gateway.1",
+    );
+    expect(JSON.stringify(adapter.log.info.args)).to.include(
+      "Using Bluetooth through ble-gateway.1.",
+    );
+    expect(
+      adapter.subscribeForeignStatesAsync.calledWithExactly(aliveId),
+    ).to.equal(true);
+    await adapter.bluetoothAdapterStateWrite;
+    expect(
+      adapter.setStateAsync.calledWith(
+        "info.bluetoothAdapterStateDisplay",
+        "The ble-gateway instance is running.",
+        true,
+      ),
+    ).to.equal(true);
+
+    adapter.onStateChange(aliveId, { val: false, ack: true });
+    await adapter.bluetoothAdapterStateWrite;
+    expect(
+      adapter.setStateAsync.calledWith(
+        "info.bluetoothAdapterState",
+        "poweredOff",
+        true,
+      ),
+    ).to.equal(true);
+    expect(
+      adapter.setStateAsync.calledWith(
+        "info.bluetoothAdapterStateDisplay",
+        "The ble-gateway instance is not running.",
+        true,
+      ),
+    ).to.equal(true);
+
+    // Gateway pushes come without a callback.
+    const handleMessage = sinon.spy(adapter.bleGatewayClient, "handleMessage");
+    adapter.onMessage({
+      command: "gattDisconnected",
+      from: "system.adapter.ble-gateway.1",
+      message: { connectionId: "unknown" },
+    });
+    expect(handleMessage.calledOnce).to.equal(true);
+    expect(handleMessage.firstCall.returnValue).to.equal(true);
+
+    await new Promise<void>((resolve) => adapter.onUnload(resolve));
+    expect(
+      adapter.sendTo.calledWith("ble-gateway.1", "unsubscribe", {}),
+    ).to.equal(false); // The gateway is stopped, so there is nothing to unsubscribe remotely.
+    expect(
+      adapter.unsubscribeForeignStatesAsync.calledOnceWithExactly(aliveId),
+    ).to.equal(true);
+    expect(adapter.bleGatewayClient).to.equal(null);
+    expect(adapter.bleGatewayScanner).to.equal(null);
+  });
+
+  it("unsubscribes remotely on unload while the gateway is alive", async () => {
+    const adapter = createGatewayStartupHarness(true);
+    await adapter.startBluetooth();
+    await new Promise<void>((resolve) => adapter.onUnload(resolve));
+    expect(
+      adapter.sendTo.calledWith("ble-gateway.1", "unsubscribe", {}),
+    ).to.equal(true);
+    expect(
+      adapter.unsubscribeForeignStatesAsync.calledOnceWithExactly(aliveId),
+    ).to.equal(true);
+  });
+
+  it("starts while the gateway is stopped and says so", async () => {
+    const adapter = createGatewayStartupHarness(false);
+
+    await adapter.startBluetooth();
+
+    expect(adapter.bluetoothScanner).to.equal(adapter.bleGatewayScanner);
+    expect(JSON.stringify(adapter.log.warn.args)).to.include(
+      "ble-gateway.1, but it is not running",
+    );
+    await adapter.bluetoothAdapterStateWrite;
+    expect(
+      adapter.setStateAsync.calledWith(
+        "info.bluetoothAdapterState",
+        "poweredOff",
+        true,
+      ),
+    ).to.equal(true);
+    await new Promise<void>((resolve) => adapter.onUnload(resolve));
+  });
+
+  it("reports an invalid gateway instance as a Bluetooth initialization error", async () => {
+    const adapter = createGatewayStartupHarness(true);
+    adapter.config.gatewayInstance = "wattcycle.0";
+    adapter.writeBluetoothScanResults = sinon.stub().resolves();
+
+    await adapter.startBluetooth();
+
+    expect(adapter.bluetoothScanner).to.equal(null);
+    expect(JSON.stringify(adapter.log.error.args)).to.include(
+      "Invalid ble-gateway instance",
+    );
+  });
+
+  it("does not touch operating-system bonds", async () => {
+    const adapter = createGatewayStartupHarness(true);
+
+    await adapter.removeBluetoothBond("EMX12345");
+
+    expect(adapter.log.warn.called).to.equal(false);
+    expect(adapter.log.info.called).to.equal(false);
+  });
+
+  it("preserves gateway-owned bonds before Automatic has started its scanner", async () => {
+    const adapter = createGatewayStartupHarness(true);
+    adapter.config.bluetoothBinding = "auto";
+    adapter.selectBluetoothGateway = sinon.stub().resolves("ble-gateway.1");
+    await adapter.removeBluetoothBond("EMX12345");
+    expect(adapter.selectBluetoothGateway.calledOnce).to.equal(true);
+    expect(adapter.log.warn.called).to.equal(false);
+  });
+
+  it("does not schedule or spend reconnect attempts while the gateway is down", async () => {
+    const adapter = createAdapterHarness();
+    const clock = sinon.useFakeTimers();
+    const isGatewayRunning = sinon.stub().returns(false);
+    const reconnect = sinon.stub().resolves();
+    adapter.bleGatewayScanner = { isGatewayRunning };
+    adapter.bluetoothStartupComplete = true;
+    adapter.bluetoothClient = {
+      hasReconnectAttemptsRemaining: sinon.stub().returns(true),
+      reconnect,
+    };
+    adapter.bluetoothConnections = new Map([["EMX12345", false]]);
+    adapter.bluetoothReconnectDelay = 10000;
+    adapter.bluetoothReconnectTimer = null;
+    adapter.bluetoothReconnectInFlight = false;
+    adapter.bluetoothManualScanInFlight = false;
+    adapter.updateBluetoothSearchReadiness = sinon.stub().resolves();
+    adapter.scheduleBluetoothReconnect();
+    expect(adapter.bluetoothReconnectTimer).to.equal(null);
+    isGatewayRunning.returns(true);
+    adapter.scheduleBluetoothReconnect();
+    expect(adapter.bluetoothReconnectTimer).not.to.equal(null);
+    isGatewayRunning.returns(false);
+    await clock.tickAsync(10000);
+    expect(reconnect.called).to.equal(false);
+    expect(adapter.bluetoothReconnectTimer).to.equal(null);
+  });
+
+  it("keeps recovery backoff when a previous in-flight attempt finishes", async () => {
+    const adapter = createAdapterHarness();
+    const clock = sinon.useFakeTimers();
+    let complete!: () => void;
+    const reconnect = sinon.stub().returns(
+      new Promise<void>((resolve) => {
+        complete = resolve;
+      }),
+    );
+    const resetReconnectAttempts = sinon.stub();
+    adapter.bleGatewayScanner = { isGatewayRunning: () => true };
+    adapter.bluetoothStartupComplete = true;
+    adapter.bluetoothClient = {
+      hasReconnectAttemptsRemaining: sinon.stub().returns(true),
+      reconnect,
+      resetReconnectAttempts,
+    };
+    adapter.bluetoothConnections = new Map([["EMX12345", false]]);
+    adapter.bluetoothReconnectDelay = 160000;
+    adapter.bluetoothReconnectTimer = null;
+    adapter.bluetoothReconnectInFlight = false;
+    adapter.bluetoothManualScanInFlight = false;
+    adapter.updateBluetoothSearchReadiness = sinon.stub().resolves();
+    adapter.scheduleBluetoothReconnect();
+    await clock.tickAsync(160000);
+    expect(adapter.bluetoothReconnectInFlight).to.equal(true);
+    adapter.handleBleGatewayRunning("ble-gateway.1");
+    expect(resetReconnectAttempts.calledOnce).to.equal(true);
+    complete();
+    await clock.tickAsync(0);
+    expect(adapter.bluetoothReconnectInFlight).to.equal(false);
+    expect(adapter.bluetoothReconnectDelay).to.equal(10000);
+    expect(adapter.bluetoothReconnectTimer).not.to.equal(null);
+    adapter.clearTimeout(adapter.bluetoothReconnectTimer);
+    adapter.bluetoothReconnectTimer = null;
+  });
+
+  it("resets an active startup attempt even before startup is complete", () => {
+    const adapter = createAdapterHarness();
+    const resetReconnectAttempts = sinon.stub();
+    adapter.bluetoothStartupComplete = false;
+    adapter.bluetoothClient = { resetReconnectAttempts };
+    adapter.bluetoothConnections = new Map([["EMX12345", false]]);
+    adapter.bluetoothReconnectDelay = 10000;
+    adapter.bluetoothReconnectTimer = null;
+    adapter.handleBleGatewayRunning("ble-gateway.1");
+    expect(resetReconnectAttempts.calledOnce).to.equal(true);
+    expect(adapter.bluetoothReconnectTimer).to.equal(null);
+  });
+
+  it("gives chargers new attempts when the gateway runs again", () => {
+    const adapter = createAdapterHarness();
+    const resetReconnectAttempts = sinon.stub();
+    adapter.bluetoothStartupComplete = true;
+    adapter.bluetoothClient = { resetReconnectAttempts };
+    adapter.bluetoothConnections = new Map([
+      ["EMX12345", true],
+      ["EMX67890", false],
+    ]);
+    adapter.bluetoothReconnectDelay = 160000;
+    adapter.bluetoothReconnectTimer = adapter.setTimeout(
+      () => undefined,
+      160000,
+    );
+    adapter.scheduleBluetoothReconnect = sinon.stub();
+
+    adapter.handleBleGatewayRunning("ble-gateway.1");
+
+    expect(resetReconnectAttempts.calledOnce).to.equal(true);
+    expect(adapter.bluetoothReconnectDelay).to.equal(10000);
+    expect(adapter.bluetoothReconnectTimer).to.equal(null);
+    expect(adapter.scheduleBluetoothReconnect.calledOnce).to.equal(true);
+
+    adapter.bluetoothConnections.set("EMX67890", true);
+    adapter.handleBleGatewayRunning("ble-gateway.1");
+    expect(resetReconnectAttempts.calledOnce).to.equal(true);
   });
 });
 

@@ -4,7 +4,7 @@
 
 import { native } from '../../io-package.json';
 
-type _AdapterConfig = typeof native;
+type _AdapterConfig = typeof native & { autoGatewayInstance?: string };
 
 // Augment the globally declared type ioBroker.AdapterConfig
 declare global {

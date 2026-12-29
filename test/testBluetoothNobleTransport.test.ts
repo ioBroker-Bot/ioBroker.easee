@@ -21,7 +21,7 @@ import {
   createNobleBluetoothScanner,
   ensureNobleDbusDependency,
   NobleBluetoothScanner as AdapterNobleBluetoothScanner,
-  pairBluezDevice,
+  inspectOrBondBluezCharger,
   removeBluezBondBySerial,
   removeConfiguredBluezBond,
   resolveNobleBinding,
@@ -140,7 +140,7 @@ class FakeService extends EventEmitter {
 }
 
 class FakePeripheral extends EventEmitter {
-  readonly address = "58:BF:25:22:05:3A";
+  readonly address = "02:11:22:33:44:55";
   state: "connecting" | "connected" | "disconnecting" | "disconnected" =
     "disconnected";
   connectable = true;
@@ -382,14 +382,589 @@ function scanner(
   );
 }
 
+describe("explicit BlueZ bonding", () => {
+  const address = "AA:BB:CC:DD:EE:FF";
+  const serial = "EH123456";
+  const path = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF";
+  function setup(
+    paired = false,
+    pairable = true,
+    connected = false,
+    pairingFails: boolean | "hang" = false,
+    failSetting?: "enable" | "disable",
+  ): { bus: MessageBus; calls: string[] } {
+    const props = {
+      Address: address,
+      Name: serial,
+      Paired: paired,
+      Bonded: paired,
+      Connected: connected,
+    };
+    const calls: string[] = [];
+    const adapterProps: Record<string, unknown> = {
+      Pairable: pairable,
+      PairableTimeout: 0,
+    };
+    let exported:
+      | { RequestConfirmation(target: string, passkey: number): void }
+      | undefined;
+    const bus = {
+      on: () => undefined,
+      export: (_path: string, agent: typeof exported) => {
+        exported = agent;
+      },
+      getProxyObject: (_name: string, target: string) =>
+        Promise.resolve({
+          getInterface: () =>
+            target === "/"
+              ? {
+                  GetManagedObjects: () =>
+                    Promise.resolve({
+                      [path]: { "org.bluez.Device1": props },
+                      "/org/bluez/hci0": {
+                        "org.bluez.Adapter1": adapterProps,
+                      },
+                    }),
+                }
+              : target === "/org/bluez/hci0"
+                ? {
+                    Get: (_interface: string, key: string) =>
+                      Promise.resolve({ value: adapterProps[key] }),
+                    Set: (
+                      _interface: string,
+                      key: string,
+                      variant: { value: unknown },
+                    ) => {
+                      calls.push(`set:${key}:${String(variant.value)}`);
+                      if (
+                        key === "Pairable" &&
+                        ((failSetting === "enable" && variant.value === true) ||
+                          (failSetting === "disable" &&
+                            variant.value === false))
+                      ) {
+                        return Promise.reject(new Error("setting denied"));
+                      }
+                      adapterProps[key] = variant.value;
+                      return Promise.resolve();
+                    },
+                  }
+                : target === "/org/bluez"
+                  ? {
+                      RegisterAgent: (
+                        _agentPath: string,
+                        capability: string,
+                      ) => {
+                        calls.push(`register:${capability}`);
+                        return Promise.resolve();
+                      },
+                      UnregisterAgent: () => {
+                        calls.push("unregister");
+                        return Promise.resolve();
+                      },
+                    }
+                  : {
+                      Pair: () => {
+                        calls.push("pair");
+                        if (pairingFails === "hang") {
+                          return new Promise<void>(() => undefined);
+                        }
+                        if (pairingFails) {
+                          return Promise.reject(new Error("Pair failed"));
+                        }
+                        expect(() =>
+                          exported?.RequestConfirmation(
+                            "/org/bluez/hci0/dev_00_00_00_00_00_00",
+                            123456,
+                          ),
+                        ).to.throw("Unexpected device");
+                        exported?.RequestConfirmation(path, 123456);
+                        props.Paired = props.Bonded = true;
+                        props.Connected = true;
+                        return Promise.resolve();
+                      },
+                      CancelPairing: () => Promise.resolve(),
+                      Disconnect: () => {
+                        calls.push("deviceDisconnect");
+                        props.Connected = false;
+                        return Promise.resolve();
+                      },
+                    },
+        }),
+      disconnect: () => {
+        calls.push("disconnect");
+      },
+    } as unknown as MessageBus;
+    return { bus, calls };
+  }
+  it("leaves a valid persistent bond untouched", async () => {
+    const { bus, calls } = setup(true);
+    expect(
+      await inspectOrBondBluezCharger(
+        address,
+        serial,
+        true,
+        testTimers,
+        () => bus,
+      ),
+    ).to.deep.equal({ paired: true, bonded: true });
+    expect(calls).to.deep.equal(["disconnect"]);
+  });
+  it("prefers Noble's active controller over a bond on another controller", async () => {
+    const devices = {
+      [path]: {
+        "org.bluez.Device1": {
+          Address: address,
+          Name: serial,
+          Paired: true,
+          Bonded: true,
+        },
+      },
+      [path.replace("hci0", "hci1")]: {
+        "org.bluez.Device1": {
+          Address: address,
+          Name: serial,
+          Paired: false,
+          Bonded: false,
+        },
+      },
+    };
+    const bus = {
+      on: () => undefined,
+      disconnect: () => undefined,
+      getProxyObject: () =>
+        Promise.resolve({
+          getInterface: () => ({
+            GetManagedObjects: () => Promise.resolve(devices),
+          }),
+        }),
+    } as unknown as MessageBus;
+    const noble = new FakeNoble();
+    Object.assign(noble, { _bindings: { _adapterPath: "/org/bluez/hci1" } });
+    const { peripheral } = makePeripheral({
+      serviceUuids: [BLUETOOTH_SERVICE_UUID],
+    });
+    Object.defineProperty(peripheral, "address", { value: address });
+    peripheral.advertisement.localName = serial;
+    noble.discoverOnScan = [peripheral];
+    const scanner = new AdapterNobleBluetoothScanner(
+      noble as unknown as Noble,
+      "dbus",
+      testTimers,
+      undefined,
+      () => bus,
+    );
+    const [candidate] = await scanner.discover(BLUETOOTH_SERVICE_UUID, 30);
+    expect(await scanner.getBondingStatus(candidate, false)).to.deep.equal({
+      paired: false,
+      bonded: false,
+    });
+    expect(
+      await inspectOrBondBluezCharger(
+        address,
+        serial,
+        false,
+        testTimers,
+        () => bus,
+      ),
+    ).to.deep.equal({ paired: true, bonded: true });
+    await scanner.close();
+  });
+
+  it("registers a scoped agent, pairs the exact verified device and removes the agent", async () => {
+    const { bus, calls } = setup();
+    expect(
+      await inspectOrBondBluezCharger(
+        address,
+        serial,
+        true,
+        testTimers,
+        () => bus,
+      ),
+    ).to.deep.equal({ paired: true, bonded: true });
+    expect(calls).to.deep.equal([
+      "register:NoInputNoOutput",
+      "pair",
+      "unregister",
+      "disconnect",
+    ]);
+  });
+  it("accepts a fresh Easee company identifier without an advertised service for an unpaired charger", async () => {
+    const { bus, calls } = setup();
+    const noble = new FakeNoble();
+    const { peripheral } = makePeripheral({
+      serviceUuids: [],
+      manufacturerData: Buffer.from([0x2e, 0x0c, 1, 2]),
+    });
+    Object.defineProperty(peripheral, "address", { value: address });
+    peripheral.advertisement.localName = serial;
+    noble.discoverOnScan = [peripheral];
+    const transport = new AdapterNobleBluetoothScanner(
+      noble as unknown as Noble,
+      "dbus",
+      testTimers,
+      undefined,
+      () => bus,
+    );
+    const candidates = await transport.discover(BLUETOOTH_SERVICE_UUID, 30, {
+      requireFreshAdvertisement: true,
+      scanWithoutServiceFilter: true,
+    });
+    expect(candidates).to.deep.equal([{ id: peripheral.id, name: serial }]);
+    expect(await transport.getBondingStatus(candidates[0], true)).to.deep.equal(
+      { paired: true, bonded: true },
+    );
+    expect(calls).to.include("pair");
+    expect(calls).to.include("deviceDisconnect");
+    await transport.close();
+  });
+  it("does not bond a same-name peripheral without an Easee service or company identifier", async () => {
+    const { bus, calls } = setup();
+    const noble = new FakeNoble();
+    const { peripheral } = makePeripheral({
+      serviceUuids: [],
+      manufacturerData: Buffer.from([0x4c, 0x00]),
+    });
+    Object.defineProperty(peripheral, "address", { value: address });
+    peripheral.advertisement.localName = serial;
+    noble.discoverOnScan = [peripheral];
+    const transport = new AdapterNobleBluetoothScanner(
+      noble as unknown as Noble,
+      "dbus",
+      testTimers,
+      undefined,
+      () => bus,
+    );
+    const candidates = await transport.discover(BLUETOOTH_SERVICE_UUID, 30, {
+      requireFreshAdvertisement: true,
+      scanWithoutServiceFilter: true,
+    });
+    expect(candidates).to.deep.equal([]);
+    await expectRejectedWithMessage(
+      transport.getBondingStatus({ id: peripheral.id, name: serial }, true),
+      "No verified charger advertisement",
+    );
+    expect(calls).to.deep.equal([]);
+    await transport.close();
+  });
+  it("allows ordinary GATT for a name-only candidate without attempting unverified BlueZ pairing", async () => {
+    const { bus, calls } = setup();
+    const noble = new FakeNoble();
+    const { peripheral } = makePeripheral({
+      serviceUuids: [],
+      manufacturerData: Buffer.from([0x4c, 0x00]),
+    });
+    Object.defineProperty(peripheral, "address", { value: address });
+    peripheral.advertisement.localName = serial;
+    noble.discoverOnScan = [peripheral];
+    const scanner = new AdapterNobleBluetoothScanner(
+      noble as unknown as Noble,
+      "dbus",
+      testTimers,
+      undefined,
+      () => bus,
+    );
+    const [candidate] = await scanner.discover(BLUETOOTH_SERVICE_UUID, 30, {
+      fallbackLocalName: serial,
+      requireFreshAdvertisement: true,
+      scanWithoutServiceFilter: true,
+    });
+    expect(candidate.name).to.equal(serial);
+    const gateway = sinon.stub().resolves(false);
+    expect(await scanner.prepareBonding(candidate, true, gateway)).to.equal(
+      false,
+    );
+    expect(calls).to.deep.equal([]);
+    sinon.assert.notCalled(gateway);
+    await scanner.close();
+  });
+  it("uses the same scoped pairing agent automatically on the verified connected BlueZ link", async () => {
+    const { bus, calls } = setup(false, true, true);
+    const noble = new FakeNoble();
+    const { peripheral } = makePeripheral({
+      serviceUuids: [],
+      manufacturerData: Buffer.from([0x2e, 0x0c, 1, 2]),
+    });
+    Object.defineProperty(peripheral, "address", { value: address });
+    peripheral.advertisement.localName = serial;
+    noble.discoverOnScan = [peripheral];
+    const transport = new AdapterNobleBluetoothScanner(
+      noble as unknown as Noble,
+      "dbus",
+      testTimers,
+      undefined,
+      () => bus,
+    );
+    const candidates = await transport.discover(BLUETOOTH_SERVICE_UUID, 30, {
+      fallbackLocalName: serial,
+    });
+    const link = await transport.connect(candidates[0]);
+    await link.pair?.();
+    expect(calls).to.deep.equal([
+      "register:NoInputNoOutput",
+      "pair",
+      "unregister",
+      "disconnect",
+    ]);
+    await link.pair?.();
+    expect(calls.filter((call) => call === "pair")).to.have.length(1);
+    await link.disconnect();
+    await transport.close();
+  });
+  it("disconnects only a temporary link created for a new automatic bond", async () => {
+    const newlyPaired = setup();
+    expect(
+      await inspectOrBondBluezCharger(
+        address,
+        serial,
+        true,
+        testTimers,
+        () => newlyPaired.bus,
+        undefined,
+        { disconnectAfterPair: true },
+      ),
+    ).to.deep.equal({ paired: true, bonded: true });
+    expect(newlyPaired.calls).to.deep.equal([
+      "register:NoInputNoOutput",
+      "pair",
+      "deviceDisconnect",
+      "unregister",
+      "disconnect",
+    ]);
+    const existing = setup(true, true, true);
+    expect(
+      await inspectOrBondBluezCharger(
+        address,
+        serial,
+        true,
+        testTimers,
+        () => existing.bus,
+        undefined,
+        { disconnectAfterPair: true },
+      ),
+    ).to.deep.equal({ paired: true, bonded: true });
+    expect(existing.calls).to.deep.equal(["disconnect"]);
+  });
+  it("opens a bounded temporary pairable window and restores the original settings after pairing", async () => {
+    const test = setup(false, false);
+    expect(
+      await inspectOrBondBluezCharger(
+        address,
+        serial,
+        true,
+        testTimers,
+        () => test.bus,
+        undefined,
+        { allowTemporaryPairable: true },
+      ),
+    ).to.deep.equal({ paired: true, bonded: true });
+    expect(test.calls).to.deep.equal([
+      "register:NoInputNoOutput",
+      "set:PairableTimeout:45",
+      "set:Pairable:true",
+      "pair",
+      "set:Pairable:false",
+      "set:PairableTimeout:0",
+      "unregister",
+      "disconnect",
+    ]);
+  });
+  it("restores the original pairable settings when Pair fails", async () => {
+    const test = setup(false, false, false, true);
+    await expectRejectedWithMessage(
+      inspectOrBondBluezCharger(
+        address,
+        serial,
+        true,
+        testTimers,
+        () => test.bus,
+        undefined,
+        { allowTemporaryPairable: true },
+      ),
+      "Pair failed",
+    );
+    expect(test.calls).to.deep.equal([
+      "register:NoInputNoOutput",
+      "set:PairableTimeout:45",
+      "set:Pairable:true",
+      "pair",
+      "set:Pairable:false",
+      "set:PairableTimeout:0",
+      "unregister",
+      "disconnect",
+    ]);
+  });
+  it("restores the original timeout without pairing when enabling Pairable is denied", async () => {
+    const test = setup(false, false, false, false, "enable");
+    await expectRejectedWithMessage(
+      inspectOrBondBluezCharger(
+        address,
+        serial,
+        true,
+        testTimers,
+        () => test.bus,
+        undefined,
+        { allowTemporaryPairable: true },
+      ),
+      "setting denied",
+    );
+    expect(test.calls).to.deep.equal([
+      "register:NoInputNoOutput",
+      "set:PairableTimeout:45",
+      "set:Pairable:true",
+      "set:PairableTimeout:0",
+      "unregister",
+      "disconnect",
+    ]);
+  });
+  it("never restores an unlimited timeout if closing the pairing window is denied", async () => {
+    const test = setup(false, false, false, false, "disable");
+    await expectRejectedWithMessage(
+      inspectOrBondBluezCharger(
+        address,
+        serial,
+        true,
+        testTimers,
+        () => test.bus,
+        undefined,
+        { allowTemporaryPairable: true },
+      ),
+      "Could not restore BlueZ temporary pairing settings",
+    );
+    expect(test.calls).to.deep.equal([
+      "register:NoInputNoOutput",
+      "set:PairableTimeout:45",
+      "set:Pairable:true",
+      "pair",
+      "set:Pairable:false",
+      "unregister",
+      "disconnect",
+    ]);
+  });
+  it("restores the temporary pairing window when the scanner is cancelled during Pair", async () => {
+    const test = setup(false, false, false, "hang");
+    const controller = new AbortController();
+    const pairing = inspectOrBondBluezCharger(
+      address,
+      serial,
+      true,
+      testTimers,
+      () => test.bus,
+      controller.signal,
+      { allowTemporaryPairable: true },
+    );
+    const rejected = expectRejectedWithMessage(
+      pairing,
+      "BLE scanner is closed",
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(test.calls).to.include("pair");
+    controller.abort();
+    await rejected;
+    expect(test.calls).to.deep.equal([
+      "register:NoInputNoOutput",
+      "set:PairableTimeout:45",
+      "set:Pairable:true",
+      "pair",
+      "set:Pairable:false",
+      "set:PairableTimeout:0",
+      "unregister",
+      "disconnect",
+    ]);
+  });
+  it("never changes an already pairable controller or existing bond", async () => {
+    const alreadyPairable = setup(false, true);
+    await inspectOrBondBluezCharger(
+      address,
+      serial,
+      true,
+      testTimers,
+      () => alreadyPairable.bus,
+      undefined,
+      { allowTemporaryPairable: true },
+    );
+    expect(alreadyPairable.calls).to.deep.equal([
+      "register:NoInputNoOutput",
+      "pair",
+      "unregister",
+      "disconnect",
+    ]);
+    const bonded = setup(true, false);
+    await inspectOrBondBluezCharger(
+      address,
+      serial,
+      true,
+      testTimers,
+      () => bonded.bus,
+      undefined,
+      { allowTemporaryPairable: true },
+    );
+    expect(bonded.calls).to.deep.equal(["disconnect"]);
+  });
+  it("rejects manual pairing of a connected device and does not change host pairability for automatic pairing", async () => {
+    const connected = setup(false, true, true);
+    await expectRejectedWithMessage(
+      inspectOrBondBluezCharger(
+        address,
+        serial,
+        true,
+        testTimers,
+        () => connected.bus,
+      ),
+      "active BlueZ connection",
+    );
+    expect(connected.calls).to.deep.equal(["disconnect"]);
+    const disabled = setup(false, false, true);
+    await expectRejectedWithMessage(
+      inspectOrBondBluezCharger(
+        address,
+        serial,
+        true,
+        testTimers,
+        () => disabled.bus,
+        undefined,
+        { connectedLink: true },
+      ),
+      "pairable mode is disabled",
+    );
+    expect(disabled.calls).to.deep.equal(["disconnect"]);
+  });
+  it("never changes pairable mode or pairs a different serial", async () => {
+    const disabled = setup(false, false);
+    await expectRejectedWithMessage(
+      inspectOrBondBluezCharger(
+        address,
+        serial,
+        true,
+        testTimers,
+        () => disabled.bus,
+      ),
+      "BlueZ pairable mode is disabled",
+    );
+    expect(disabled.calls).to.deep.equal(["disconnect"]);
+    const wrong = setup();
+    await expectRejectedWithMessage(
+      inspectOrBondBluezCharger(
+        address,
+        "UNKNOWN",
+        true,
+        testTimers,
+        () => wrong.bus,
+      ),
+      "No unique verified BlueZ charger",
+    );
+    expect(wrong.calls).to.deep.equal(["disconnect"]);
+  });
+});
+
 function fakeBluezBus(
   pair: () => Promise<void>,
   counters: { pairCalls: number; disconnects: number },
   paired = false,
 ): MessageBus {
-  const devicePath = "/org/bluez/hci0/dev_58_BF_25_22_05_3A";
+  const devicePath = "/org/bluez/hci0/dev_02_11_22_33_44_55";
   const bus = {
     on: () => bus,
+    export: () => undefined,
     getProxyObject: (_service: string, path: string) =>
       Promise.resolve(
         path === "/"
@@ -399,15 +974,24 @@ function fakeBluezBus(
                   Promise.resolve({
                     [devicePath]: {
                       "org.bluez.Device1": {
-                        Address: { value: "58:BF:25:22:05:3A" },
+                        Address: { value: "02:11:22:33:44:55" },
+                        Name: { value: "Easee charger" },
                         Paired: { value: paired },
+                        Bonded: { value: paired },
+                        Connected: { value: true },
                       },
+                    },
+                    "/org/bluez/hci0": {
+                      "org.bluez.Adapter1": { Pairable: true },
                     },
                   }),
               }),
             }
           : {
               getInterface: () => ({
+                RegisterAgent: () => Promise.resolve(),
+                UnregisterAgent: () => Promise.resolve(),
+                CancelPairing: () => Promise.resolve(),
                 Pair: () => {
                   counters.pairCalls++;
                   return pair();
@@ -424,7 +1008,7 @@ function fakeBluezRemovalBus(
   properties: Record<string, unknown>,
   counters: { removedPaths: string[]; disconnects: number },
 ): MessageBus {
-  const devicePath = "/org/bluez/hci0/dev_58_BF_25_22_05_3A";
+  const devicePath = "/org/bluez/hci0/dev_02_11_22_33_44_55";
   const bus = {
     on: () => bus,
     getProxyObject: (_service: string, path: string) => {
@@ -453,170 +1037,6 @@ function fakeBluezRemovalBus(
 }
 
 describe("BlueZ pairing", () => {
-  it("rejects invalid or over-limit timeouts before opening D-Bus", async () => {
-    let busFactoryCalls = 0;
-    for (const timeoutMs of [
-      0,
-      -1,
-      Number.NaN,
-      Number.POSITIVE_INFINITY,
-      MAX_NODE_TIMEOUT_MS + 1,
-    ]) {
-      await expectRejectedWithMessage(
-        pairBluezDevice("58:BF:25:22:05:3A", testTimers, timeoutMs, () => {
-          busFactoryCalls++;
-          return fakeBluezBus(() => Promise.resolve(), {
-            pairCalls: 0,
-            disconnects: 0,
-          });
-        }),
-        "BlueZ pairing timeout",
-      );
-    }
-    expect(busFactoryCalls).to.equal(0);
-  });
-
-  it("pairs the matching BlueZ Device1 object once", async () => {
-    const counters = { pairCalls: 0, disconnects: 0 };
-    const busFactory = (): MessageBus =>
-      fakeBluezBus(() => Promise.resolve(), counters);
-    await pairBluezDevice("58:BF:25:22:05:3A", testTimers, 100, busFactory);
-
-    expect(counters).to.deep.equal({ pairCalls: 1, disconnects: 1 });
-  });
-
-  it("does not call Pair again for an existing BlueZ bond", async () => {
-    const counters = { pairCalls: 0, disconnects: 0 };
-    const busFactory = (): MessageBus =>
-      fakeBluezBus(() => Promise.resolve(), counters, true);
-    await pairBluezDevice("58:BF:25:22:05:3A", testTimers, 100, busFactory);
-
-    expect(counters).to.deep.equal({ pairCalls: 0, disconnects: 1 });
-  });
-
-  it("does not open D-Bus when pairing is already cancelled", async () => {
-    const controller = new AbortController();
-    controller.abort();
-    let busFactoryCalls = 0;
-
-    await expectRejectedWithMessage(
-      pairBluezDevice(
-        "58:BF:25:22:05:3A",
-        testTimers,
-        100,
-        () => {
-          busFactoryCalls++;
-          return fakeBluezBus(() => Promise.resolve(), {
-            pairCalls: 0,
-            disconnects: 0,
-          });
-        },
-        controller.signal,
-      ),
-      "BLE scanner is closed",
-    );
-
-    expect(busFactoryCalls).to.equal(0);
-  });
-
-  it("does not call Pair if cancellation wins while the device proxy resolves", async () => {
-    const controller = new AbortController();
-    const devicePath = "/org/bluez/hci0/dev_58_BF_25_22_05_3A";
-    let notifyDeviceProxyRequested!: () => void;
-    const deviceProxyRequested = new Promise<void>((resolve) => {
-      notifyDeviceProxyRequested = resolve;
-    });
-    let resolveDeviceProxy!: (deviceObject: {
-      getInterface: () => { Pair: () => Promise<void> };
-    }) => void;
-    const deviceProxy = new Promise<{
-      getInterface: () => { Pair: () => Promise<void> };
-    }>((resolve) => {
-      resolveDeviceProxy = resolve;
-    });
-    let pairCalls = 0;
-    let disconnects = 0;
-    const bus = {
-      on: () => undefined,
-      getProxyObject: (_service: string, path: string) =>
-        path === "/"
-          ? Promise.resolve({
-              getInterface: () => ({
-                GetManagedObjects: () =>
-                  Promise.resolve({
-                    [devicePath]: {
-                      "org.bluez.Device1": {
-                        Address: { value: "58:BF:25:22:05:3A" },
-                      },
-                    },
-                  }),
-              }),
-            })
-          : (notifyDeviceProxyRequested(), deviceProxy),
-      disconnect: () => disconnects++,
-    } as unknown as MessageBus;
-
-    const pairing = pairBluezDevice(
-      "58:BF:25:22:05:3A",
-      testTimers,
-      100,
-      () => bus,
-      controller.signal,
-    );
-    await deviceProxyRequested;
-    resolveDeviceProxy({
-      getInterface: () => ({
-        Pair: () => {
-          pairCalls++;
-          return Promise.resolve();
-        },
-      }),
-    });
-    controller.abort();
-
-    await expectRejectedWithMessage(pairing, "BLE scanner is closed");
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(pairCalls).to.equal(0);
-    expect(disconnects).to.equal(1);
-  });
-
-  it("surfaces Device1.Pair failures", async () => {
-    const counters = { pairCalls: 0, disconnects: 0 };
-    const busFactory = (): MessageBus =>
-      fakeBluezBus(
-        () => Promise.reject(new Error("AuthenticationCanceled")),
-        counters,
-      );
-    const pairing = pairBluezDevice(
-      "58:BF:25:22:05:3A",
-      testTimers,
-      100,
-      busFactory,
-    );
-    await expectRejectedWithMessage(
-      pairing,
-      "BlueZ pairing failed: AuthenticationCanceled",
-    );
-    expect(counters).to.deep.equal({ pairCalls: 1, disconnects: 1 });
-  });
-
-  it("times out a stalled Device1.Pair call and closes the D-Bus bus", async () => {
-    const counters = { pairCalls: 0, disconnects: 0 };
-    const busFactory = (): MessageBus =>
-      fakeBluezBus(() => new Promise(() => undefined), counters);
-    const pairing = pairBluezDevice(
-      "58:BF:25:22:05:3A",
-      testTimers,
-      5,
-      busFactory,
-    );
-    await expectRejectedWithMessage(
-      pairing,
-      "BlueZ pairing timed out after 5 ms",
-    );
-    expect(counters).to.deep.equal({ pairCalls: 1, disconnects: 1 });
-  });
-
   it("cancels a pending Device1.Pair on scanner close and disconnects its bus", async () => {
     const counters = { pairCalls: 0, disconnects: 0 };
     const pairingTimers = new Set<ioBroker.Timeout>();
@@ -664,7 +1084,10 @@ describe("BlueZ pairing", () => {
       busFactory,
     );
     await transport.discover(BLUETOOTH_SERVICE_UUID, 20);
-    const link = await transport.connect({ id: fixture.peripheral.id });
+    const link = await transport.connect({
+      id: fixture.peripheral.id,
+      name: fixture.peripheral.advertisement.localName,
+    });
     const pair = link.pair;
     if (!pair) {
       throw new Error("Expected BlueZ pairing support");
@@ -690,7 +1113,7 @@ describe("BlueZ bond removal", () => {
         {
           Name: { value: "EMX12345" },
           Paired: { value: true },
-          Address: { value: "58:BF:25:22:05:3A" },
+          Address: { value: "02:11:22:33:44:55" },
         },
         counters,
       );
@@ -698,7 +1121,7 @@ describe("BlueZ bond removal", () => {
     await removeBluezBondBySerial("EMX12345", testTimers, 100, busFactory);
 
     expect(counters).to.deep.equal({
-      removedPaths: ["/org/bluez/hci0/dev_58_BF_25_22_05_3A"],
+      removedPaths: ["/org/bluez/hci0/dev_02_11_22_33_44_55"],
       disconnects: 1,
     });
   });
@@ -708,12 +1131,12 @@ describe("BlueZ bond removal", () => {
       {
         Name: { value: "EMX99999" },
         Paired: { value: true },
-        Address: { value: "58:BF:25:22:05:3A" },
+        Address: { value: "02:11:22:33:44:55" },
       },
       {
         Name: { value: "EMX12345" },
         Paired: { value: false },
-        Address: { value: "58:BF:25:22:05:3A" },
+        Address: { value: "02:11:22:33:44:55" },
       },
     ]) {
       const counters = { removedPaths: [] as string[], disconnects: 0 };
@@ -1162,7 +1585,7 @@ describe("Noble Bluetooth transport", () => {
 
   it("logs timed GATT and disconnect stages without BLE identifiers or payloads", async () => {
     const noble = new FakeNoble();
-    const fixture = makePeripheral({ id: "58:BF:25:22:05:3A" });
+    const fixture = makePeripheral({ id: "02:11:22:33:44:55" });
     fixture.peripheral.advertisement.localName = "EMX12345";
     noble.peripherals.set(fixture.peripheral.id, fixture.peripheral);
     noble.discoverOnScan = [fixture.peripheral];
@@ -1201,7 +1624,7 @@ describe("Noble Bluetooth transport", () => {
     expect(output).to.match(
       /stage=transport.disconnect state=completed durationMs=\d+/,
     );
-    expect(output).not.to.include("58:BF:25:22:05:3A");
+    expect(output).not.to.include("02:11:22:33:44:55");
     expect(output).not.to.include("EMX12345");
     expect(output).not.to.include("sensitive hello payload");
   });
@@ -1295,7 +1718,7 @@ describe("Noble Bluetooth transport", () => {
 
   it("logs the Noble disconnect status without identifying the peripheral", async () => {
     const noble = new FakeNoble();
-    const fixture = makePeripheral({ id: "58:BF:25:22:05:3A" });
+    const fixture = makePeripheral({ id: "02:11:22:33:44:55" });
     fixture.peripheral.advertisement.localName = "EMX12345";
     noble.peripherals.set(fixture.peripheral.id, fixture.peripheral);
     noble.discoverOnScan = [fixture.peripheral];
@@ -1313,7 +1736,7 @@ describe("Noble Bluetooth transport", () => {
     expect(output).to.include(
       "stage=transport.disconnect state=observed source=peripheral_event status=62 statusDescription=Connection_Failed_to_be_Established",
     );
-    expect(output).not.to.include("58:BF:25:22:05:3A");
+    expect(output).not.to.include("02:11:22:33:44:55");
     expect(output).not.to.include("EMX12345");
     await transport.close();
   });

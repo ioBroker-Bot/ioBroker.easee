@@ -50,6 +50,12 @@ interface AdminConfigItem {
   timeout?: number;
   credentialType?: string;
   disableCreation?: boolean;
+  adapter?: string;
+  default?: string;
+  defaultFunc?: string;
+  allowDeactivate?: boolean;
+  onlyEnabled?: boolean;
+  options?: { label: string; value: string }[];
   items?: Record<string, AdminConfigItem>;
 }
 
@@ -120,6 +126,8 @@ interface ManualScanAdapter {
     warn: sinon.SinonStub;
   };
   runBluetoothManualScan(): Promise<ScanResponse>;
+  runBluetoothBonding(pair: boolean): Promise<ScanResponse>;
+  onMessage(message: ioBroker.Message): void;
   updateBluetoothAdapterState(state: BluetoothAdapterState): void;
   updateBluetoothSearchReadiness(): Promise<void>;
 }
@@ -273,6 +281,174 @@ function readBluetoothTabs(): {
   };
 }
 
+describe("explicit Bluetooth bonding", () => {
+  it("preserves a valid bond and resumes regular work", async () => {
+    const { adapter, scanner, stateWrites } = createHarness("poweredOn", [
+      { id: "device", name: "EMX123456" },
+    ]);
+    adapter.bluetoothConnections.set("EMX123456", false);
+    const status = sinon.stub().resolves({ paired: true, bonded: true });
+    scanner.getBondingStatus = status;
+    expect(await adapter.runBluetoothBonding(true)).to.deep.equal({
+      result: "bonded",
+    });
+    sinon.assert.calledOnceWithExactly(
+      status,
+      { id: "device", name: "EMX123456" },
+      false,
+    );
+    expect(adapter.bluetoothManualScanInFlight).to.equal(false);
+    sinon.assert.calledOnce(adapter.scheduleBluetoothReconnect);
+    expect(lastStateValue(stateWrites, "info.bluetoothBondingStatus")).to.equal(
+      "Bluetooth bond exists. Existing bonding was preserved.",
+    );
+  });
+
+  it("pairs only a unique matching charger, after inspecting its bond", async () => {
+    const candidate = { id: "device", name: "EMX123456" };
+    const { adapter, scanner } = createHarness("poweredOn", [
+      candidate,
+      { id: "other", name: "OTHER" },
+    ]);
+    adapter.bluetoothConnections.set("EMX123456", false);
+    const status = sinon.stub();
+    status.onFirstCall().resolves({ paired: false, bonded: false });
+    status.onSecondCall().resolves({ paired: true, bonded: true });
+    scanner.getBondingStatus = status;
+    expect(await adapter.runBluetoothBonding(true)).to.deep.equal({
+      result: "bonded",
+    });
+    expect(status.args).to.deep.equal([
+      [candidate, false],
+      [candidate, true],
+    ]);
+    expect(scanner.discover.firstCall.args[2]).to.deep.equal({
+      requireFreshAdvertisement: true,
+      scanWithoutServiceFilter: true,
+    });
+  });
+
+  it("rejects ambiguous targets and restores lifecycle", async () => {
+    const { adapter, scanner } = createHarness("poweredOn", [
+      { id: "one", name: "EMX123456" },
+      { id: "two", name: "EMX123456" },
+    ]);
+    adapter.bluetoothConnections.set("EMX123456", false);
+    const status = sinon.stub();
+    scanner.getBondingStatus = status;
+    expect(await adapter.runBluetoothBonding(true)).to.deep.equal({
+      error: "notFound",
+    });
+    sinon.assert.notCalled(status);
+    expect(adapter.bluetoothManualScanInFlight).to.equal(false);
+  });
+
+  it("does not start pairing if the charger is connected", async () => {
+    const { adapter, scanner } = createHarness();
+    const status = sinon.stub();
+    scanner.getBondingStatus = status;
+    expect(await adapter.runBluetoothBonding(true)).to.deep.equal({
+      result: "connected",
+    });
+    sinon.assert.notCalled(scanner.discover);
+    sinon.assert.notCalled(status);
+  });
+
+  it("rejects asserted user from untrusted sender and missing confirmation", () => {
+    const { adapter } = createHarness();
+    const sendTo = sinon.stub();
+    Object.assign(adapter, { sendTo });
+    const base = {
+      command: "bluetoothBond",
+      callback: { id: 1 },
+      user: "system.user.admin",
+      message: { confirm: true },
+    };
+    adapter.onMessage({
+      ...base,
+      from: "system.adapter.other.0",
+    } as unknown as ioBroker.Message);
+    adapter.onMessage({
+      ...base,
+      from: "system.adapter.admin.0",
+      message: {},
+    } as unknown as ioBroker.Message);
+    expect(sendTo.args.map((args) => args[2])).to.deep.equal([
+      { error: "unauthorized" },
+      { error: "unauthorized" },
+    ]);
+  });
+  it("allows authenticated administrator-group members, denies other users and missing identity", async () => {
+    const { adapter } = createHarness();
+    const sendTo = sinon.stub();
+    const run = sinon.stub().resolves({ result: "bonded" });
+    Object.assign(adapter, {
+      sendTo,
+      runBluetoothBonding: run,
+      getForeignObjectAsync: sinon.stub().resolves({
+        type: "group",
+        common: { members: ["system.user.operator"] },
+      }),
+    });
+    for (const user of [
+      "system.user.operator",
+      "system.user.viewer",
+      undefined,
+    ]) {
+      adapter.onMessage({
+        command: "bluetoothBond",
+        from: "system.adapter.admin.0",
+        callback: { id: 1 },
+        user,
+        message: { confirm: true },
+      } as unknown as ioBroker.Message);
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    sinon.assert.calledOnce(run);
+    expect(sendTo.args.map((args) => args[2])).to.have.deep.members([
+      { result: "bonded" },
+      { error: "unauthorized" },
+      { error: "unauthorized" },
+    ]);
+  });
+
+  it("does not automatically select a local gateway without a local controller", async () => {
+    const { adapter } = createHarness();
+    const select = adapter as unknown as {
+      selectBluetoothGateway(): Promise<string | null>;
+    };
+    Object.assign(adapter, {
+      namespace: "easee.0",
+      config: {
+        bluetoothBinding: "auto",
+        autoGatewayInstance: "ble-gateway.0",
+      },
+      getForeignObjectAsync: sinon
+        .stub()
+        .resolves({ type: "instance", common: { host: "local" } }),
+      getObjectViewAsync: sinon.stub().resolves({
+        rows: [
+          {
+            id: "system.adapter.ble-gateway.0",
+            value: {
+              common: { host: "local", enabled: true },
+              native: { hciDevice: "none" },
+            },
+          },
+          {
+            id: "system.adapter.ble-gateway.1",
+            value: {
+              common: { host: "local", enabled: true },
+              native: { hciDevice: "0" },
+            },
+          },
+        ],
+      }),
+    });
+    expect(await select.selectBluetoothGateway()).to.equal("ble-gateway.1");
+  });
+});
+
 describe("manual Bluetooth search", () => {
   afterEach(() => sinon.restore());
 
@@ -282,6 +458,86 @@ describe("manual Bluetooth search", () => {
 
     expect(manualSearch.showProcess).to.equal(false);
     expect(manualSearch.timeout).to.be.greaterThan(30000);
+  });
+
+  it("hides Automatic gateway selection for zero or one enabled local instance and defaults to the first", async () => {
+    const item = readBluetoothTabs().advanced.items.autoGatewayInstance;
+    const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+    const hidden = new AsyncFunction(
+      "data",
+      "_socket",
+      "_common",
+      `return ${item.hidden}`,
+    );
+    const defaultFunc = new AsyncFunction(
+      "data",
+      "_socket",
+      "_common",
+      "_alive",
+      item.defaultFunc,
+    );
+    const data = { connectionMode: "bluetooth", bluetoothBinding: "auto" };
+    const common = { host: "local" };
+    const instance = (
+      number: number,
+      host = "local",
+      enabled = true,
+      hciDevice = "0",
+    ): {
+      _id: string;
+      common: { host: string; enabled: boolean };
+      native: { hciDevice: string };
+    } => ({
+      _id: `system.adapter.ble-gateway.${number}`,
+      common: { host, enabled },
+      native: { hciDevice },
+    });
+    const getAdapterInstances = sinon.stub();
+    const socket = { getAdapterInstances };
+    getAdapterInstances.resolves([
+      instance(0, "remote"),
+      instance(1, "local", false),
+      instance(3, "local", true, "none"),
+    ]);
+    expect(await hidden(data, socket, common)).to.equal(true);
+    getAdapterInstances.resolves([instance(0, "remote"), instance(2)]);
+    expect(await hidden(data, socket, common)).to.equal(true);
+    expect(await defaultFunc(data, socket, common, false)).to.equal(undefined);
+    getAdapterInstances.resolves([
+      instance(10),
+      instance(2),
+      instance(0, "remote"),
+    ]);
+    expect(await hidden(data, socket, common)).to.equal(false);
+    expect(await defaultFunc(data, socket, common, false)).to.equal(
+      "ble-gateway.2",
+    );
+    expect(await defaultFunc(data, socket, common, true)).to.equal(undefined);
+    expect(
+      await hidden({ ...data, bluetoothBinding: "gateway" }, socket, common),
+    ).to.equal(true);
+    expect(
+      await hidden({ ...data, connectionMode: "cloud" }, socket, common),
+    ).to.equal(true);
+  });
+
+  it("shows temporary pairing permissions only for applicable Linux Bluetooth modes", () => {
+    const item = readBluetoothTabs().advanced.items.temporarilyAllowPairable;
+    const hidden = new Function("data", "_os", `return ${item.hidden}`);
+    expect(item.type).to.equal("checkbox");
+    const data = { connectionMode: "bluetooth", bluetoothBinding: "dbus" };
+    expect(hidden(data, "linux")).to.equal(false);
+    expect(hidden(data, "win32")).to.equal(true);
+    expect(hidden(data, "darwin")).to.equal(true);
+    expect(hidden({ ...data, bluetoothBinding: "gateway" }, "linux")).to.equal(
+      false,
+    );
+    expect(hidden({ ...data, bluetoothBinding: "hci" }, "linux")).to.equal(
+      true,
+    );
+    expect(hidden({ ...data, connectionMode: "cloud" }, "linux")).to.equal(
+      true,
+    );
   });
 
   it("keeps connection settings and advanced Bluetooth functions in two tabs", () => {
@@ -322,6 +578,9 @@ describe("manual Bluetooth search", () => {
     expect(advanced.hidden).to.equal("data.connectionMode !== 'bluetooth'");
     expect(Object.keys(advancedItems)).to.deep.equal([
       "bluetoothBinding",
+      "gatewayInstance",
+      "autoGatewayInstance",
+      "temporarilyAllowPairable",
       "_bluetoothAdapterStatusLabel",
       "_bluetoothAdapterStatus",
       "_bluetoothSearchReadinessLabel",
@@ -329,6 +588,9 @@ describe("manual Bluetooth search", () => {
       "_bluetoothManualSearch",
       "_bluetoothScanResultsLabel",
       "_bluetoothScanResults",
+      "_bluetoothBondingCheck",
+      "_bluetoothBond",
+      "_bluetoothBondingStatus",
     ]);
     for (const advancedKey of Object.keys(advancedItems)) {
       expect(connectionItems).not.to.have.property(advancedKey);
@@ -340,6 +602,26 @@ describe("manual Bluetooth search", () => {
     );
     expect(advancedItems.bluetoothBinding.label).to.equal(
       "Bluetooth connection method",
+    );
+    expect(advancedItems.bluetoothBinding.default).to.equal("auto");
+    expect(
+      advancedItems.bluetoothBinding.options?.map((option) => option.value),
+    ).to.deep.equal(["auto", "dbus", "hci", "gateway"]);
+    expect(advancedItems.gatewayInstance.type).to.equal("instance");
+    expect(advancedItems.gatewayInstance.adapter).to.equal("ble-gateway");
+    expect(advancedItems._bluetoothBond.timeout).to.be.greaterThan(140000);
+    expect(advancedItems.gatewayInstance.default).to.equal("ble-gateway.0");
+    expect(advancedItems.gatewayInstance.hidden).to.equal(
+      "data.connectionMode !== 'bluetooth' || data.bluetoothBinding !== 'gateway'",
+    );
+    expect(advancedItems.autoGatewayInstance.type).to.equal("instance");
+    expect(advancedItems.autoGatewayInstance.allowDeactivate).to.equal(false);
+    expect(advancedItems.autoGatewayInstance.onlyEnabled).to.equal(true);
+    expect(advancedItems.autoGatewayInstance.defaultFunc).to.contain(
+      "getAdapterInstances",
+    );
+    expect(advancedItems.autoGatewayInstance.hidden).to.contain(
+      "data.bluetoothBinding !== 'auto'",
     );
     expect(advancedItems._bluetoothAdapterStatus.oid).to.equal(
       "info.bluetoothAdapterStateDisplay",
@@ -393,6 +675,11 @@ describe("manual Bluetooth search", () => {
       "Automatic (recommended)",
       "System Bluetooth service (Linux)",
       "Direct adapter access (advanced)",
+      "Via ble-gateway adapter",
+      "BLE gateway instance",
+      "The ble-gateway instance that owns the Bluetooth controller and connects to the chargers. See the Bluetooth guide for its limits.",
+      "The ble-gateway instance is running.",
+      "The ble-gateway instance is not running.",
       "The local Bluetooth adapter is ready.",
       "Bluetooth is turned off.",
       "Bluetooth access is not allowed.",
@@ -465,7 +752,7 @@ describe("manual Bluetooth search", () => {
   it("shows useful scan identifiers while redacting PINs without configuring devices", async () => {
     const candidates: BluetoothCandidate[] = [
       {
-        id: "58:BF:25:22:05:3A",
+        id: "02:11:22:33:44:55",
         name: "Easee Home EMX123456 secret-pin PIN=1234 PIN 5678",
       },
       { id: "ble-id-2" },
@@ -508,7 +795,7 @@ describe("manual Bluetooth search", () => {
       "Easee Home EMX123456 [redacted] PIN [redacted] PIN [redacted]",
     );
     expect(finalState).not.to.contain("5678");
-    expect(finalState).to.contain("58:BF:25:22:05:3A");
+    expect(finalState).to.contain("02:11:22:33:44:55");
     expect(finalState).to.contain("Name not broadcast");
     expect(finalState).to.contain("ble-id-2");
     expect(finalState).not.to.contain("secret-pin");
@@ -672,7 +959,7 @@ describe("manual Bluetooth search", () => {
     );
     sinon.assert.calledOnceWithExactly(
       adapter.log.error,
-      "Bluetooth connection failed after 3 attempts for Garage: Disconnected 62",
+      "Bluetooth connection failed after 3 attempts for Garage: Disconnected 62 BLE link setup failed before authentication; check range and possible 2.4 GHz wireless coexistence.",
     );
     sinon.assert.notCalled(adapter.log.warn);
   });
@@ -685,7 +972,7 @@ describe("manual Bluetooth search", () => {
       name: "Garage",
       status: "connecting",
       error: new Error(
-        "Authentication failed for charger EMX123456 at /org/bluez/hci0/dev_58_BF_25_22_05_3A (58:BF:25:22:05:3A) using PIN secret-pin",
+        "Authentication failed for charger EMX123456 at /org/bluez/hci0/dev_02_11_22_33_44_55 (02:11:22:33:44:55) using PIN secret-pin",
       ),
     });
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -703,14 +990,14 @@ describe("manual Bluetooth search", () => {
     );
     expect(logs).not.to.contain("secret-pin");
     expect(logs).not.to.contain("EMX123456");
-    expect(logs).not.to.contain("58:BF:25:22:05:3A");
-    expect(logs).not.to.contain("dev_58_BF_25_22_05_3A");
+    expect(logs).not.to.contain("02:11:22:33:44:55");
+    expect(logs).not.to.contain("dev_02_11_22_33_44_55");
     const states = JSON.stringify(
       stateWrites.getCalls().map((call) => call.args[1]),
     );
     expect(states).not.to.contain("secret-pin");
     expect(states).not.to.contain("EMX123456");
-    expect(states).not.to.contain("58:BF:25:22:05:3A");
+    expect(states).not.to.contain("02:11:22:33:44:55");
   });
 
   it("reports the local adapter as not ready without starting a search", async () => {
@@ -790,7 +1077,7 @@ describe("manual Bluetooth search", () => {
   it("reports Easee manufacturer-signature matches without exposing advertisement data", async () => {
     const candidates: BluetoothCandidate[] = [
       {
-        id: "58:BF:25:22:05:3A",
+        id: "02:11:22:33:44:55",
         name: "TEST0001 EMX123456 secret-pin",
         connectable: true,
       },
@@ -826,7 +1113,7 @@ describe("manual Bluetooth search", () => {
     expect(finalState).to.contain(
       "TEST0001 EMX123456 [redacted] [connectable; service UUIDs: none; manufacturer ID 3118: match]",
     );
-    expect(finalState).to.contain("58:BF:25:22:05:3A");
+    expect(finalState).to.contain("02:11:22:33:44:55");
     expect(finalState).not.to.contain("secret-pin");
     expect(finalState).not.to.contain("manufacturerData");
     expect(finalState).not.to.contain("de ad");

@@ -508,7 +508,8 @@ describe("Bluetooth client boundary", () => {
     const devices = [
       { serial: "EMX12345", pin: "1234", name: "Garage charger" },
     ];
-    const maxDiscoveryTimeout = MAX_NODE_TIMEOUT_MS - 1000;
+    const maxDiscoveryTimeout =
+      MAX_NODE_TIMEOUT_MS - BLUETOOTH_TEARDOWN_TIMEOUT_MS - 1000;
 
     expect(
       () =>
@@ -534,6 +535,31 @@ describe("Bluetooth client boundary", () => {
           setupTimeoutMs: MAX_NODE_TIMEOUT_MS + 1,
         }),
     ).to.throw(RangeError);
+  });
+
+  it("accepts discovered chargers even when BlueZ scan teardown takes several seconds", async () => {
+    const clock = sinon.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date"],
+    });
+    const scanner = new FakeScanner();
+    sinon.stub(scanner, "discover").callsFake(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 11450));
+      return scanner.discoveryResults;
+    });
+    const instance = new BluetoothClient(
+      [{ serial: "EMX12345", pin: "1234", name: "Garage charger" }],
+      scanner,
+      { discoveryTimeoutMs: 8000 },
+    );
+    try {
+      const startup = instance.start();
+      await clock.tickAsync(11451);
+      await startup;
+      expect(scanner.connects).to.deep.equal(["temporary-device-address"]);
+    } finally {
+      clock.restore();
+      await instance.stop();
+    }
   });
 
   it("closes an active discovery scan immediately when stopping", async () => {
@@ -717,6 +743,153 @@ describe("Bluetooth client boundary", () => {
     await instance.stop();
   });
 
+  it("serializes gateway notification setup before starting HELLO", async () => {
+    const clock = sinon.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date"],
+    });
+    const scanner = new FakeScanner();
+    scanner.link.pair = undefined;
+    const subscribe = scanner.link.subscribe.bind(scanner.link);
+    const events: string[] = [];
+    sinon
+      .stub(scanner.link, "subscribe")
+      .callsFake(async (channel, listener) => {
+        events.push(`start:${channel}`);
+        await new Promise<void>((resolve) => setTimeout(resolve, 4500));
+        await subscribe(channel, listener);
+        events.push(`done:${channel}`);
+      });
+    const instance = new BluetoothClient(
+      [{ serial: "EMX12345", pin: "1234", name: "Garage charger" }],
+      scanner,
+      { serializeNotificationSetup: true, setupTimeoutMs: 10000 },
+    );
+    try {
+      const startup = instance.start();
+      await clock.tickAsync(18001);
+      await startup;
+      expect(events).to.deep.equal([
+        "start:hello",
+        "done:hello",
+        "start:command",
+        "done:command",
+        "start:config",
+        "done:config",
+        "start:state",
+        "done:state",
+      ]);
+      expect(scanner.link.writes[0]?.channel).to.equal("hello");
+      await instance.poll("EMX12345");
+    } finally {
+      clock.restore();
+      await instance.stop();
+    }
+  });
+
+  it("allows a long gateway HELLO write and captures replies before its acknowledgement", async () => {
+    const clock = sinon.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date"],
+    });
+    const scanner = new FakeScanner();
+    scanner.link.pair = undefined;
+    const write = scanner.link.write.bind(scanner.link);
+    sinon.stub(scanner.link, "write").callsFake(async (channel, data) => {
+      if (channel === "hello") {
+        await new Promise<void>((resolve) => setTimeout(resolve, 8800));
+      }
+      await write(channel, data);
+      if (channel === "hello") {
+        // The notification may arrive before the sendTo response.
+        await new Promise<void>((resolve) => setTimeout(resolve, 200));
+      }
+    });
+    const instance = new BluetoothClient(
+      [{ serial: "EMX12345", pin: "1234", name: "Garage charger" }],
+      scanner,
+      { writeTimeoutMs: 20000, requestTimeoutMs: 5000 },
+    );
+    try {
+      const startup = instance.start();
+      await clock.tickAsync(18001);
+      await startup;
+      expect(
+        scanner.link.writes.filter((x) => x.channel === "hello"),
+      ).to.have.length(2);
+      await instance.poll("EMX12345");
+    } finally {
+      clock.restore();
+      await instance.stop();
+    }
+  });
+
+  it("bounds a hanging gateway write independently of notification timeout", async () => {
+    const clock = sinon.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date"],
+    });
+    const scanner = new FakeScanner();
+    scanner.link.pair = undefined;
+    scanner.link.deferHelloWrites = true;
+    const statuses: BluetoothStatusEvent[] = [];
+    const instance = new BluetoothClient(
+      [{ serial: "EMX12345", pin: "1234", name: "Garage charger" }],
+      scanner,
+      {
+        writeTimeoutMs: 20000,
+        requestTimeoutMs: 5000,
+        onStatus: (event) => statuses.push(event),
+      },
+    );
+    try {
+      const startup = instance.start();
+      await clock.tickAsync(10000);
+      expect(statuses.at(-1)?.status).to.equal("connecting");
+      await clock.tickAsync(10001);
+      await startup;
+      expect(statuses.at(-1)?.status).to.equal("disconnected");
+      expect(statuses.at(-1)?.error?.message).to.include(
+        "Timed out writing BLE hello request",
+      );
+      scanner.link.releasePendingHelloWrites();
+    } finally {
+      clock.restore();
+      await instance.stop();
+    }
+  });
+
+  it("starts its gateway response timeout after the write acknowledgement", async () => {
+    const clock = sinon.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date"],
+    });
+    const scanner = new FakeScanner();
+    scanner.link.pair = undefined;
+    sinon.stub(scanner.link, "write").callsFake(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 8800));
+    });
+    const statuses: BluetoothStatusEvent[] = [];
+    const instance = new BluetoothClient(
+      [{ serial: "EMX12345", pin: "1234", name: "Garage charger" }],
+      scanner,
+      {
+        writeTimeoutMs: 20000,
+        requestTimeoutMs: 5000,
+        onStatus: (event) => statuses.push(event),
+      },
+    );
+    try {
+      const startup = instance.start();
+      await clock.tickAsync(13000);
+      expect(statuses.at(-1)?.status).to.equal("connecting");
+      await clock.tickAsync(801);
+      await startup;
+      expect(statuses.at(-1)?.error?.message).to.include(
+        "Timed out waiting for BLE hello response",
+      );
+    } finally {
+      clock.restore();
+      await instance.stop();
+    }
+  });
+
   it("reports when a HELLO write is still pending at response timeout and teardown", async () => {
     const scanner = new FakeScanner();
     scanner.link.deferHelloWrites = true;
@@ -817,6 +990,74 @@ describe("Bluetooth client boundary", () => {
     await instance.stop();
   });
 
+  it("prepares a bond before connecting, without making a second pairing request", async () => {
+    const scanner = new FakeScanner();
+    const prepareBonding = sinon.stub().callsFake((): Promise<boolean> => {
+      expect(scanner.connects).to.deep.equal([]);
+      return Promise.resolve(true);
+    });
+    const instance = new BluetoothClient(
+      [{ serial: "EMX12345", pin: "1234", name: "Garage charger" }],
+      scanner,
+      { prepareBonding },
+    );
+    await instance.start();
+    expect(prepareBonding.calledOnce).to.equal(true);
+    expect(scanner.discoveryCalls).to.equal(2);
+    expect(scanner.connects).to.deep.equal(["temporary-device-address"]);
+    expect(scanner.link.pairCalls).to.equal(0);
+    expect(
+      scanner.link.writes.filter((write) => write.channel === "hello"),
+    ).to.have.length(2);
+    await instance.stop();
+  });
+  it("does not connect a different device found in the post-bond scan", async () => {
+    const scanner = new FakeScanner();
+    const prepareBonding = sinon.stub().callsFake((): Promise<boolean> => {
+      scanner.discoveryResults = [
+        { id: "different-address", name: "EMX12345" },
+      ];
+      return Promise.resolve(true);
+    });
+    const instance = new BluetoothClient(
+      [{ serial: "EMX12345", pin: "1234", name: "Garage charger" }],
+      scanner,
+      { prepareBonding },
+    );
+    await instance.start();
+    expect(scanner.discoveryCalls).to.equal(2);
+    expect(scanner.connects).to.deep.equal([]);
+    await instance.stop();
+  });
+  it("does not rescan or pair again when the existing bond is valid", async () => {
+    const scanner = new FakeScanner();
+    const prepareBonding = sinon.stub().resolves(false);
+    const instance = new BluetoothClient(
+      [{ serial: "EMX12345", pin: "1234", name: "Garage charger" }],
+      scanner,
+      { prepareBonding },
+    );
+    await instance.start();
+    expect(scanner.discoveryCalls).to.equal(1);
+    expect(scanner.link.pairCalls).to.equal(0);
+    expect(scanner.connects).to.deep.equal(["temporary-device-address"]);
+    await instance.stop();
+  });
+  it("does not open a GATT link if preconnection bonding fails", async () => {
+    const scanner = new FakeScanner();
+    const prepareBonding = sinon.stub().rejects(new Error("pairing refused"));
+    const instance = new BluetoothClient(
+      [{ serial: "EMX12345", pin: "1234", name: "Garage charger" }],
+      scanner,
+      { prepareBonding },
+    );
+    await instance.start();
+    expect(prepareBonding.calledOnce).to.equal(true);
+    expect(scanner.connects).to.deep.equal([]);
+    expect(scanner.link.pairCalls).to.equal(0);
+    await instance.stop();
+  });
+
   it("pairs a restored configured charger before its first hello write", async () => {
     const scanner = new FakeScanner();
     scanner.link.authenticationWriteFailures.push(
@@ -853,6 +1094,18 @@ describe("Bluetooth client boundary", () => {
     expect(
       scanner.link.writes.filter((write) => write.channel === "hello"),
     ).to.have.length(1);
+    await instance.stop();
+  });
+
+  it("does not automatically pair ambiguous devices advertising the saved serial", async () => {
+    const scanner = new FakeScanner();
+    scanner.discoveryResults = [
+      { id: "one", name: "EMX12345" },
+      { id: "two", name: "EMX12345" },
+    ];
+    const instance = client(scanner);
+    await instance.start();
+    expect(scanner.link.pairCalls).to.equal(0);
     await instance.stop();
   });
 
@@ -895,7 +1148,7 @@ describe("Bluetooth client boundary", () => {
       new Error("org.bluez.Error.NotAuthorized: Insufficient Authentication"),
     );
     const pairingError = new Error(
-      "BlueZ pairing failed for EMX12345; PIN 1234; address 58:BF:25:22:05:3A",
+      "BlueZ pairing failed for EMX12345; PIN 1234; address 02:11:22:33:44:55",
     );
     Object.assign(pairingError, {
       code: "org.bluez.Error.AuthenticationCanceled",
@@ -923,7 +1176,7 @@ describe("Bluetooth client boundary", () => {
       statuses.find((event) => event.status === "connecting" && event.error)
         ?.error?.message,
     ).to.equal(
-      "BlueZ pairing failed for EMX12345; PIN 1234; address 58:BF:25:22:05:3A",
+      "BlueZ pairing failed for EMX12345; PIN 1234; address 02:11:22:33:44:55",
     );
     const output = diagnostics.join("\n");
     expect(output).to.include("stage=security.pairing state=failed");
@@ -933,7 +1186,7 @@ describe("Bluetooth client boundary", () => {
     expect(output).to.include("errorStatus=5");
     expect(output).not.to.include("EMX12345");
     expect(output).not.to.include("1234");
-    expect(output).not.to.include("58:BF:25:22:05:3A");
+    expect(output).not.to.include("02:11:22:33:44:55");
     await instance.stop();
   });
 
@@ -1064,6 +1317,96 @@ describe("Bluetooth client boundary", () => {
     expect(scanner.discoveryCalls).to.equal(3);
     expect(statuses.at(-1)).to.equal(finalFailure);
     await instance.stop();
+  });
+
+  it("gives exhausted chargers new attempts on request", async () => {
+    const scanner = new FakeScanner();
+    scanner.discoveryFailures = 3;
+    const instance = new BluetoothClient(
+      [{ serial: "EMX12345", pin: "1234", name: "Garage charger" }],
+      scanner,
+    );
+
+    await instance.start();
+    await instance.reconnect();
+    await instance.reconnect();
+    expect(instance.hasReconnectAttemptsRemaining()).to.equal(false);
+
+    // E.g. the ble-gateway instance owning the controller runs again.
+    instance.resetReconnectAttempts();
+    expect(instance.hasReconnectAttemptsRemaining()).to.equal(true);
+    await instance.reconnect();
+
+    expect(scanner.discoveryCalls).to.equal(4);
+    await instance.poll("EMX12345");
+    // A connected charger keeps its state.
+    instance.resetReconnectAttempts();
+    expect(instance.hasReconnectAttemptsRemaining()).to.equal(false);
+    await instance.stop();
+  });
+
+  it("resets the budget of an active third attempt when the gateway recovers", async () => {
+    const scanner = new FakeScanner();
+    scanner.discoveryFailures = 2;
+    const statuses: BluetoothStatusEvent[] = [];
+    const instance = new BluetoothClient(
+      [{ serial: "EMX12345", pin: "1234", name: "Garage charger" }],
+      scanner,
+      { onStatus: (event) => statuses.push(event) },
+    );
+    await instance.start();
+    await instance.reconnect();
+    let rejectAttempt!: (error: Error) => void;
+    const third = sinon
+      .stub(scanner, "discover")
+      .onFirstCall()
+      .returns(
+        new Promise((_resolve, reject) => {
+          rejectAttempt = reject;
+        }),
+      );
+    try {
+      const activeAttempt = instance.reconnect();
+      expect(statuses.at(-1)?.attempt).to.equal(3);
+      instance.resetReconnectAttempts();
+      rejectAttempt(new Error("old attempt failed during gateway restart"));
+      await activeAttempt;
+      expect(statuses.at(-1)?.retryExhausted).to.equal(false);
+      expect(instance.hasReconnectAttemptsRemaining()).to.equal(true);
+      third.restore();
+      await instance.reconnect();
+      expect(statuses.at(-1)?.status).to.equal("connected");
+      expect(statuses.at(-1)?.attempt).to.equal(1);
+      await instance.poll("EMX12345");
+    } finally {
+      await instance.stop();
+      sinon.restore();
+    }
+  });
+
+  it("does not consume any attempts while its transport owner is unavailable", async () => {
+    const scanner = new FakeScanner();
+    let running = false;
+    const statuses: BluetoothStatusEvent[] = [];
+    const instance = new BluetoothClient(
+      [{ serial: "EMX12345", pin: "1234", name: "Garage charger" }],
+      scanner,
+      { canConnect: () => running, onStatus: (event) => statuses.push(event) },
+    );
+    try {
+      await instance.start();
+      await instance.reconnect();
+      await instance.reconnect();
+      expect(scanner.discoveryCalls).to.equal(0);
+      expect(instance.hasReconnectAttemptsRemaining()).to.equal(true);
+      running = true;
+      await instance.reconnect();
+      expect(scanner.discoveryCalls).to.equal(1);
+      expect(statuses.at(-1)?.attempt).to.equal(1);
+      expect(statuses.at(-1)?.status).to.equal("connected");
+    } finally {
+      await instance.stop();
+    }
   });
 
   it("resets the attempt limit after a successful connection", async () => {

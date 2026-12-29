@@ -156,7 +156,7 @@
     },
     "dependencies": [
       {
-        "js-controller": ">=7.2.2"
+        "js-controller": ">=7.2.5"
       }
     ],
     "globalDependencies": [
@@ -175,6 +175,8 @@
   "native": {
     "connectionMode": "cloud",
     "bluetoothBinding": "auto",
+    "gatewayInstance": "ble-gateway.0",
+    "temporarilyAllowPairable": true,
     "username": "+49",
     "client_secret": "",
     "credentialId": "",
