@@ -127,6 +127,9 @@ agents (e.g. pi-agent) and script authors: `{ help, commands }`, where
 This adapter would not have been possible without the great work of @Newan (https://github.com/Newan), who developed former releases of this adapter.
 
 ## Changelog
+
+### **WORK IN PROGRESS**
+- (copilot) Adapter requires node.js >= 22.22.2 now
 <!--
   Placeholder for the next version (at the beginning of the line):
   ### **WORK IN PROGRESS**
